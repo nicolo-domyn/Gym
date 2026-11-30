@@ -48,7 +48,11 @@ harbor_agent:
       # Extra kwargs forwarded to the Harbor AgentConfig
       harbor_agent_kwargs:
         # Hard stop on number of turns per episode. Remove to enable unlimited turns.
-        max_turns: 20
+        # [CUSTOM-HARBOR-MAX-TURNS 2026-11-30] Was 20. Measured on 3221 trials run with a 200-turn
+        # cap (rollout filter, step-5429, 2700 s agent timeout): a 20-turn cap cut 47% of them and
+        # kept 85% of the passes; 60 keeps all of them (cut 3%, 4.5% would exceed 120k tokens).
+        # The agent timeout usually binds first (~50 s/turn): 900 s, the default, is ~18 turns.
+        max_turns: 60
         # Include reasoning content in chat history for each turn.
         interleaved_thinking: true
         # Keep off for RL so the model is not asked to compress context mid-trajectory.
@@ -87,7 +91,10 @@ harbor_agent:
       # *_max_timeout: Cap — uses the task's own timeout but clamps it
       #                to this maximum. Shorter per-task timeouts are respected.
       # timeout_multiplier: Multiplied after override/cap resolution.
-      harbor_agent_override_timeout: null               # Override agent timeout (seconds)
+      # [CUSTOM-HARBOR-MAX-TURNS 2026-11-30] 2700 s instead of the tasks' 900 s (~18 turns at
+      # ~50 s/turn), so that max_turns above can actually be reached. A /run must end within Gym's
+      # 1 h client timeout (server_utils.py): agent + verifier + setup must stay under 3600 s.
+      harbor_agent_override_timeout: 2700               # Override agent timeout (seconds)
       harbor_agent_max_timeout: null           # Cap agent timeout (seconds)
       harbor_verifier_override_timeout: null            # Override verifier timeout (seconds)
       harbor_verifier_max_timeout: null        # Cap verifier timeout (seconds)
