@@ -145,6 +145,9 @@ def main() -> int:
     proc = subprocess.run(ssh_cmd, shell=True)
     elapsed = time.time() - t0
     print(f"=== extract_swesmith_home_cache: one-time extraction build took {elapsed:.1f}s (rc={proc.returncode}) ===")
+    
+    if proc.returncode != 0:
+        print(f"=== extract_swesmith_home_cache: WARNING: build command failed, rc={proc.returncode} ===")
 
     # [CUSTOM-SWESMITH-HOME-CACHE-TAR 2026-11-27] app.py's per-rollout restore reads a single
     # tarball, not this exploded directory -- confirmed directly that `cp -a`/`shutil.copytree`
@@ -184,8 +187,9 @@ def main() -> int:
 
     size = subprocess.run(["du", "-sh", str(cache_dir)], capture_output=True, text=True).stdout.split()
     tar_size = subprocess.run(["du", "-sh", str(cache_tar)], capture_output=True, text=True).stdout.split() if cache_tar.is_file() else []
+    status = "OK" if proc.returncode == 0 and tar_proc.returncode == 0 else "DEGRADED (see WARNING above)"
     print(
-        f"=== extract_swesmith_home_cache: done, cache at {cache_dir} ({size[0] if size else '?'}), "
+        f"=== extract_swesmith_home_cache: done [{status}], cache at {cache_dir} ({size[0] if size else '?'}), "
         f"tar at {cache_tar} ({tar_size[0] if tar_size else '?'}) ==="
     )
     return 0
