@@ -1,7 +1,9 @@
 import asyncio
+import socket
 import time
 from concurrent.futures.process import BrokenProcessPool
 from types import SimpleNamespace
+from typing import Optional
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -15,9 +17,14 @@ from resources_servers.brave_search.app import (
     BraveSearchResourcesServer,
     BraveSearchResourcesServerConfig,
     BraveSearchVerifyRequest,
+    ProxyCheckError,
     _normalize_option,
+    _proxy_denies_non_public,
     box_parser,
 )
+
+
+PROXY_URL = "http://user:pw@proxy.example:3128"  # pragma: allowlist secret
 
 
 class TestApp:
@@ -311,6 +318,152 @@ class TestBrowse:
         assert response.page_content.startswith("Error: URL not allowed")
         assert sent == ["http://93.184.215.14/"]
 
+    def _mock_dns(self, monkeypatch, answers: dict) -> None:
+        """Resolve hostnames from answers (host -> list of IPs); an unknown host fails to resolve."""
+
+        async def getaddrinfo(host, port, *args, **kwargs):
+            if host not in answers:
+                raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+            return [
+                (socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))
+                for ip in answers[host]
+            ]
+
+        monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", getaddrinfo)
+
+    async def test_browse_allows_hostname_resolving_to_public_addresses(self, server, monkeypatch) -> None:
+        self._mock_dns(monkeypatch, {"example.org": ["93.184.215.14", "2606:2800:21f:cb07:6820:80da:af6b:8b2c"]})
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, text="page", headers={"content-type": "text/plain"})
+
+        self._mock_transport(monkeypatch, handler)
+        response = await server.browse(BaseGetPageContentRequest(url="https://example.org/"))
+        assert response.page_content == "page"
+
+    async def test_browse_blocks_hostname_resolving_to_a_private_address(self, server, monkeypatch) -> None:
+        # One private address among public ones is enough to refuse the host.
+        self._mock_dns(monkeypatch, {"internal.example.org": ["93.184.215.14", "10.1.0.2"]})
+        handler = MagicMock(side_effect=AssertionError("request must not be sent"))
+        self._mock_transport(monkeypatch, handler)
+        response = await server.browse(BaseGetPageContentRequest(url="https://internal.example.org/"))
+        assert (
+            response.page_content
+            == "Error: URL not allowed: host 'internal.example.org' is not a public internet address"
+        )
+        handler.assert_not_called()
+
+    async def test_browse_blocks_unresolvable_hostname(self, server, monkeypatch) -> None:
+        self._mock_dns(monkeypatch, {})
+        handler = MagicMock(side_effect=AssertionError("request must not be sent"))
+        self._mock_transport(monkeypatch, handler)
+        response = await server.browse(BaseGetPageContentRequest(url="https://no-such-host.invalid/"))
+        assert response.page_content == "Error: URL not allowed: could not resolve host 'no-such-host.invalid'"
+        handler.assert_not_called()
+
+    async def test_browse_resolves_the_idna_encoded_host(self, server, monkeypatch) -> None:
+        # getaddrinfo on the Unicode host would look up "strasse.de" (IDNA 2003), not the site httpx connects to.
+        self._mock_dns(monkeypatch, {"xn--strae-oqa.de": ["93.184.215.14"]})
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, text="page", headers={"content-type": "text/plain"})
+
+        self._mock_transport(monkeypatch, handler)
+        response = await server.browse(BaseGetPageContentRequest(url="https://straße.de/"))
+        assert response.page_content == "page"
+
+    def _use_verified_proxy(self, server, monkeypatch, handler) -> None:
+        """As if the startup check found a proxy that refuses non-public destinations; handler plays the proxy."""
+        server._browse_proxies = {"http": PROXY_URL, "https": PROXY_URL}
+        monkeypatch.setattr(
+            "resources_servers.brave_search.app._proxy_transport", lambda proxy_url: httpx.MockTransport(handler)
+        )
+
+    async def test_browse_through_verified_proxy_leaves_hostnames_to_it(self, server, monkeypatch) -> None:
+        async def getaddrinfo(*args, **kwargs):
+            raise AssertionError("hostnames must not be resolved locally behind a verified proxy")
+
+        monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", getaddrinfo)
+        sent = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            sent.append(str(request.url))
+            return httpx.Response(200, text="page", headers={"content-type": "text/plain"})
+
+        self._use_verified_proxy(server, monkeypatch, handler)
+        response = await server.browse(BaseGetPageContentRequest(url="https://example.org/"))
+        assert response.page_content == "page"
+        assert sent == ["https://example.org/"]
+
+    async def test_browse_through_verified_proxy_still_blocks_literal_private_ips(self, server, monkeypatch) -> None:
+        handler = MagicMock(side_effect=AssertionError("request must not be sent"))
+        self._use_verified_proxy(server, monkeypatch, handler)
+        response = await server.browse(BaseGetPageContentRequest(url="http://127.0.0.1:8000/"))
+        assert response.page_content == "Error: URL not allowed: host '127.0.0.1' is not a public internet address"
+        handler.assert_not_called()
+
+    async def test_browse_reports_proxy_dns_failure(self, server, monkeypatch) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(503, headers={"X-Squid-Error": "ERR_DNS_FAIL 0"})
+
+        self._use_verified_proxy(server, monkeypatch, handler)
+        response = await server.browse(BaseGetPageContentRequest(url="https://no-such-host.invalid/"))
+        assert response.page_content == "Error: URL not allowed: could not resolve host 'no-such-host.invalid'"
+
+    async def test_browse_reports_proxy_refusal_without_fallback_retry(self, server, monkeypatch) -> None:
+        sent = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            sent.append(request.headers["user-agent"])
+            return httpx.Response(403, headers={"X-Squid-Error": "ERR_ACCESS_DENIED 0"})
+
+        self._use_verified_proxy(server, monkeypatch, handler)
+        response = await server.browse(BaseGetPageContentRequest(url="http://localhost:8000/"))
+        assert response.page_content == (
+            "Error: URL not allowed: the proxy refused 'localhost' "
+            "(only public internet addresses on ports 80 and 443 are allowed)"
+        )
+        assert sent == [server.config.browse_user_agent]
+
+    @pytest.mark.parametrize(
+        "proxy_error, expected",
+        [
+            (
+                "403 Forbidden",
+                "Error: URL not allowed: the proxy refused 'www.example.org' "
+                "(only public internet addresses on ports 80 and 443 are allowed)",
+            ),
+            (
+                "503 Service Unavailable",
+                "Error: URL not allowed: could not resolve or connect to host 'www.example.org'",
+            ),
+        ],
+    )
+    async def test_browse_reports_https_tunnel_refusal(self, server, monkeypatch, proxy_error, expected) -> None:
+        # httpcore raises ProxyError("<status> <reason>") when the proxy refuses a CONNECT, without the headers.
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ProxyError(proxy_error, request=request)
+
+        self._use_verified_proxy(server, monkeypatch, handler)
+        response = await server.browse(BaseGetPageContentRequest(url="https://www.example.org/"))
+        assert response.page_content == expected
+
+    async def test_browse_without_verified_proxy_keeps_proxy_error_unexpected(self, server, monkeypatch) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ProxyError("403 Forbidden", request=request)
+
+        self._mock_transport(monkeypatch, handler)
+        response = await server.browse(BaseGetPageContentRequest(url="https://93.184.215.14/"))
+        assert response.page_content == "Error: Unexpected error = 403 Forbidden"
+
+    async def test_browse_without_verified_proxy_ignores_squid_error_header(self, server, monkeypatch) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(503, headers={"X-Squid-Error": "ERR_DNS_FAIL 0"})
+
+        self._mock_transport(monkeypatch, handler)
+        response = await server.browse(BaseGetPageContentRequest(url="http://93.184.215.14/"))
+        assert response.page_content == "Error: HTTP 503 Service Unavailable"
+
     async def test_browse_sends_user_agent_and_reports_http_status(self, server, monkeypatch) -> None:
         seen = []
 
@@ -440,3 +593,92 @@ class TestBrowse:
         self._mock_transport(monkeypatch, handler)
         response = await server.browse(BaseGetPageContentRequest(url="http://93.184.215.14/"))
         assert response.page_content == "Error: timed out after 10s"
+
+
+class TestProxyCheck:
+    def _proxy(self, monkeypatch, handler) -> None:
+        monkeypatch.setattr(
+            "resources_servers.brave_search.app._proxy_transport", lambda proxy_url: httpx.MockTransport(handler)
+        )
+
+    @pytest.mark.parametrize(
+        "status, headers, expected",
+        [
+            (403, {"X-Squid-Error": "ERR_ACCESS_DENIED 0"}, True),
+            (503, {"X-Squid-Error": "ERR_CONNECT_FAIL 111"}, False),  # the proxy tried to connect
+            (403, {}, False),  # a 403 from a service on the proxy's loopback, not from the proxy
+            (200, {}, False),
+        ],
+    )
+    async def test_proxy_denies_non_public(self, monkeypatch, status, headers, expected) -> None:
+        sent = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            sent.append(str(request.url))
+            return httpx.Response(status, headers=headers)
+
+        self._proxy(monkeypatch, handler)
+        assert await _proxy_denies_non_public(PROXY_URL, timeout=1.0) is expected
+        assert sent == ["http://127.0.0.1/"]
+
+    async def test_unreachable_proxy_is_undecided(self, monkeypatch) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("connection refused", request=request)
+
+        self._proxy(monkeypatch, handler)
+        assert await _proxy_denies_non_public(PROXY_URL, timeout=1.0) is None
+
+    @pytest.fixture
+    def server(self, monkeypatch):
+        for var in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
+            monkeypatch.delenv(var, raising=False)
+        update = {"browse_proxy_probe_attempts": 3, "browse_proxy_probe_retry_sec": 0.0}
+        config = TestApp()._config().model_copy(update=update)
+        return BraveSearchResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+
+    def _check(self, monkeypatch, *results: Optional[bool]) -> AsyncMock:
+        check = AsyncMock(side_effect=list(results))
+        monkeypatch.setattr("resources_servers.brave_search.app._proxy_denies_non_public", check)
+        return check
+
+    def _set_proxy(self, monkeypatch) -> None:
+        monkeypatch.setenv("HTTP_PROXY", PROXY_URL)
+        monkeypatch.setenv("https_proxy", PROXY_URL)
+
+    async def test_no_proxy(self, server, monkeypatch) -> None:
+        check = self._check(monkeypatch)
+        assert await server._verified_browse_proxies() is None
+        check.assert_not_called()
+
+    async def test_proxy_for_one_scheme_only_fails(self, server, monkeypatch) -> None:
+        monkeypatch.setenv("https_proxy", PROXY_URL)
+        check = self._check(monkeypatch)
+        with pytest.raises(ProxyCheckError, match="set only for"):
+            await server._verified_browse_proxies()
+        check.assert_not_called()
+
+    async def test_verified_proxy(self, server, monkeypatch) -> None:
+        self._set_proxy(monkeypatch)
+        check = self._check(monkeypatch, True)
+        assert await server._verified_browse_proxies() == {"http": PROXY_URL, "https": PROXY_URL}
+        check.assert_awaited_once_with(PROXY_URL, server.config.browse_proxy_probe_timeout_sec)
+
+    async def test_proxy_that_does_not_deny_fails_without_retry(self, server, monkeypatch) -> None:
+        self._set_proxy(monkeypatch)
+        check = self._check(monkeypatch, False)
+        with pytest.raises(ProxyCheckError, match="DENY_NON_PUBLIC_DST=true"):
+            await server._verified_browse_proxies()
+        assert check.await_count == 1
+
+    async def test_unreachable_proxy_is_retried(self, server, monkeypatch) -> None:
+        self._set_proxy(monkeypatch)
+        check = self._check(monkeypatch, None, None, True)
+        assert await server._verified_browse_proxies() == {"http": PROXY_URL, "https": PROXY_URL}
+        assert check.await_count == 3
+
+    async def test_proxy_unreachable_after_all_attempts_fails(self, server, monkeypatch) -> None:
+        self._set_proxy(monkeypatch)
+        check = self._check(monkeypatch, None, None, None)
+        with pytest.raises(ProxyCheckError, match="unreachable after 3 attempts"):
+            await server._verified_browse_proxies()
+        assert check.await_count == 3

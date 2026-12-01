@@ -38,8 +38,16 @@ with Qwen3-32B so samples are not easily answerable without external search assi
   `browse_extract_workers` processes, with a `browse_extract_timeout_sec` limit; after a timeout
   the pool is replaced and its workers are killed once no request waits on them. Non-2xx answers
   come back as `Error: HTTP <status>`. URLs whose host is not a public internet address
-  (localhost, private and link-local ranges), including redirect targets, are refused. Brave's MCP
-  server has no page-fetch tool of its own.
+  (localhost, private and link-local ranges), including redirect targets, are refused. With a
+  forward proxy in the environment (`http_proxy` and `https_proxy`), the proxy must refuse such
+  destinations itself (squidward's `DENY_NON_PUBLIC_DST=true`: a `403` with `X-Squid-Error:
+  ERR_ACCESS_DENIED` for `http://127.0.0.1/`). The server checks this at startup and does not start
+  if the proxy answers without refusing, is set for only one of the two schemes, or stays
+  unreachable after `browse_proxy_probe_attempts` attempts `browse_proxy_probe_retry_sec` apart.
+  Every request then goes through the proxy, `NO_PROXY` included, and hostnames are left to it,
+  which also covers DNS rebinding and does not depend on DNS on the node. Without a proxy, hosts
+  are resolved and checked locally, which does not cover DNS rebinding. Brave's MCP server has no
+  page-fetch tool of its own.
 
 ### Verifier
 Extracts the MCQ option from the last balanced `\boxed{...}` of the last assistant message,
