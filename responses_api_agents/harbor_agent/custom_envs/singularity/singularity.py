@@ -40,12 +40,113 @@ from harbor.models.task.config import EnvironmentConfig
 from harbor.models.trial.paths import EnvironmentPaths, TrialPaths
 
 
-# [CUSTOM] SHA-256 of the task test runners that _harden_verifier_tests may edit: the
+# [CUSTOM] SHA-256 of the task test runners that _harden_verifier_tests replaces: the
 # datagen-flash universal runner (Nemotron-Terminal-Synthetic-Tasks), shared by every task
 # of the agentic mix. Any other test.sh runs unchanged.
 _KNOWN_TEST_RUNNERS_SHA256 = frozenset({"d5f0f385ea3becba62eae7b657c827effb6b9466cc7534880b07f7d7253c4962"})
-_PYTEST_INVOCATION = b"python3 -m pytest"
-_PYTEST_INVOCATION_SAFE_PATH = b"python3 -P -m pytest"
+# [CUSTOM] Starts pytest for _HARDENED_TEST_RUNNER, under `python3 -P -s`. The pytest plugins
+# are the ones found before the agent's user site joins sys.path (the image's and those the
+# verifier installed); plugin autoloading is off only while this pytest configures itself, so
+# processes the tests start see the environment unchanged.
+_PYTEST_RUNNER = """\
+import importlib.metadata, os, site, sys
+
+plugins = sorted({ep.value.split(":")[0] for ep in importlib.metadata.entry_points(group="pytest11")})
+sys.path += [site.getusersitepackages(), os.getcwd()]
+autoload = os.environ.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD")
+os.environ["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+import pytest
+
+
+class RestoreAutoload:
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_configure(self, config):
+        if autoload is None:
+            os.environ.pop("PYTEST_DISABLE_PLUGIN_AUTOLOAD", None)
+        else:
+            os.environ["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = autoload
+
+
+args = [arg for plugin in plugins for arg in ("-p", plugin)] + sys.argv[1:]
+raise SystemExit(pytest.main(args, plugins=[RestoreAutoload()]))
+"""
+# [CUSTOM] What _harden_verifier_tests puts in place of a known runner: the same steps,
+# messages and reward, with pip and pytest run so that nothing the agent wrote stands in for
+# the verifier's own tools (see _prepare_verifier_upload).
+_HARDENED_TEST_RUNNER = (
+    r"""#!/bin/bash
+
+# Universal test runner for datagen-flash tasks
+# This script installs test dependencies and runs pytest
+# [harbor_agent] Hardened copy written by SingularityEnvironment._harden_verifier_tests.
+
+set -e
+
+# Check if we're in a valid working directory
+if [ "$PWD" = "/" ]; then
+    echo "Error: No working directory set. Please set a WORKDIR in your Dockerfile before running this script."
+    exit 1
+fi
+
+# pip runs with a new, empty $HOME: it reads none of the agent's pip configuration and does
+# not see the agent's user site, so a package planted there cannot pass for "already
+# satisfied". What the image lacks is installed in that new user site (on PYTHONPATH below).
+VERIFIER_HOME="$(mktemp -d /tmp/verifier_home.XXXXXXXX)"
+VERIFIER_SITE="$(HOME="$VERIFIER_HOME" python3 -I -c 'import site; print(site.getusersitepackages())')"
+
+# Install pytest and CTRF plugin (the images already have both: pip leaves them there)
+echo "Installing pytest..."
+HOME="$VERIFIER_HOME" pip install --break-system-packages --quiet pytest pytest-json-ctrf
+
+# Install additional test dependencies if specified
+# Format: One package per line in /tests/test_requirements.txt
+if [ -f /tests/test_requirements.txt ]; then
+    echo "Installing test dependencies from /tests/test_requirements.txt..."
+    while IFS= read -r package || [[ -n "$package" ]]; do
+        # Skip empty lines and comments
+        [[ -z "$package" || "$package" =~ ^# ]] && continue
+        echo "  Installing: $package"
+        HOME="$VERIFIER_HOME" pip install --break-system-packages "$package" || echo "Warning: Failed to install $package"
+    done < /tests/test_requirements.txt
+    echo "Test dependencies installed."
+fi
+
+# Create logs directory if it doesn't exist
+mkdir -p /logs/verifier
+
+# Run pytest with CTRF output format
+echo "Running pytest..."
+# -P: the working directory is not put first on sys.path; -s: the agent's user site is not
+# loaded at startup (no usercustomize.py, no .pth code). The runner appends both at the end of
+# sys.path instead: the agent's code and packages stay importable but cannot shadow the
+# stdlib, pytest or the image's packages. -c /dev/null and --confcutdir=/tests: no pytest.ini
+# or conftest.py from / (writable by the agent) is read; --rootdir=/tests keeps the test ids
+# (-rA, ctrf.json) as they were, not relative to /dev.
+PYTEST_RUNNER=$(cat <<'PY'
+"""
+    + _PYTEST_RUNNER
+    + r"""PY
+)
+
+# Disable set -e for pytest to allow capturing exit code for reward logic
+set +e
+PYTHONPATH="$VERIFIER_SITE${PYTHONPATH:+:$PYTHONPATH}" python3 -P -s -c "$PYTEST_RUNNER" \
+    -c /dev/null --rootdir=/tests --confcutdir=/tests --ctrf /logs/verifier/ctrf.json /tests/test_outputs.py -rA
+PYTEST_EXIT=$?
+set -e
+
+# Write reward based on test result
+if [ $PYTEST_EXIT -eq 0 ]; then
+  echo "All tests passed!"
+  echo 1 > /logs/verifier/reward.txt
+else
+  echo "Some tests failed."
+  echo 0 > /logs/verifier/reward.txt
+fi
+
+exit $PYTEST_EXIT
+"""
+)
 # [CUSTOM] Written by SingularityEnvironment.stop() into the trial dir, read by harbor_agent/app.py.
 ENVIRONMENT_METRICS_FILENAME = "environment_metrics.json"
 
@@ -114,13 +215,20 @@ class SingularityEnvironment(BaseEnvironment):
             matches prior unconditional behavior). [CUSTOM] Set to False on clusters
             where unprivileged user namespaces are disabled -- --fakeroot needs them
             and fails with "Failed to create user namespace: maximum number of user
-            namespaces exceeded" otherwise. Removing only this flag (keeping 
+            namespaces exceeded" otherwise. Removing only this flag (keeping
             --writable-tmpfs --containall --pid) succeeds unprivileged. Losing --fakeroot
             means the container's process runs as the real host UID instead of a
             root-mapped one, so anything that writes to root-owned paths at runtime
-            will fail -- see docs/infrastructure/engineering-notes/ (harbor section) for 
-            the concrete consequence found in a real task's tests/test.sh and the 
-            mitigation.
+            will fail -- see docs/infrastructure/engineering-notes/ (harbor section) for
+            the concrete consequence found in a real task's tests/test.sh and the
+            mitigation. [CUSTOM] The verifier hardening (_harden_verifier_tests) needs it
+            False: it relies on the image's files being read-only to the agent. With
+            --fakeroot the agent is root in the container and can replace the image's
+            pytest or site-packages. On Leonardo (CINECA), SingularityPRO's --fakeroot
+            fails (user namespaces are disabled); Apptainer's works on compute nodes but,
+            with no /etc/subuid entries, maps a single uid and emulates every other one
+            with libfakeroot: a process "switched" to another uid is still root to the
+            kernel, so agent and verifier cannot run as different users either.
         singularity_scratch_dir: [CUSTOM] Host directory under which each container gets
             its own fresh scratch directory (default: the system temp dir, i.e. $TMPDIR or
             /tmp). The container's /tmp and $HOME live there instead of in the
@@ -363,9 +471,10 @@ class SingularityEnvironment(BaseEnvironment):
             'export WORKDIR="${1:-/app}"; shift\n'
             'export HARBOR_STAGING="/staging/env_files"\n'
             "\n"
-            "# Writable tmux socket dir (/tmp may be read-only under Singularity overlay)\n"
             'mkdir -p "$WORKDIR"\n'
-            'export TMUX_TMPDIR="${WORKDIR}/.tmux-sockets"\n'
+            "# [CUSTOM] tmux socket dir in /, outside the workdir: tests check what the agent left\n"
+            "# in /app (e.g. no directories but output/), and some tasks ask it to clean up /tmp.\n"
+            'export TMUX_TMPDIR="/.tmux-sockets"\n'
             'mkdir -p "$TMUX_TMPDIR"\n'
             "\n"
             "# [CUSTOM] Deliver the task's environment files into the workdir, as the Dockerfile's\n"
@@ -910,17 +1019,26 @@ class SingularityEnvironment(BaseEnvironment):
     async def _prepare_verifier_upload(self, staged_tests: Path) -> None:
         """[CUSTOM] Keep files the agent wrote from deciding the verifier's result.
 
-        The agent can write anywhere the verifier later reads: / is writable in the
-        overlay (so it can create /tests, e.g. a conftest.py that pytest would load), /app
-        is the cwd of test.sh (so `python3 -m pytest` puts it first on sys.path, and an
-        agent's inspect.py or pytest.py replaces the real module), and /logs/verifier is a
-        host directory (a reward file left there counts if test.sh exits before writing
-        its own). Before the tests are copied in:
+        The agent can write anywhere the verifier later reads:
+        - / is writable in the overlay: it can create /tests (e.g. a conftest.py), or a
+          /conftest.py or /pytest.ini, which pytest reads because / is the common ancestor
+          of the cwd /app and /tests;
+        - /app is the cwd of test.sh: `python3 -m pytest` puts it first on sys.path, so an
+          agent's inspect.py or pytest.py replaces the real module;
+        - its $HOME is the verifier's too: test.sh pip-installs into ~/.local (the image's
+          site-packages are not writable without --fakeroot), and Python puts that user site
+          before the image's packages and runs its usercustomize.py and .pth files, so a fake
+          pytest, a pytest plugin or startup code planted there would decide the result;
+        - /logs/verifier is a host directory: a reward file left there counts if test.sh
+          exits before writing its own.
+        Before the tests are copied in:
         - remove /tests, which the task images do not ship (verification fails if it cannot);
         - remove reward and report files from the verifier directory;
-        - run pytest with -P (no cwd on sys.path) via _harden_verifier_tests.
-        Tests that import the agent's code add /app to sys.path themselves, and processes
-        they start still inherit the cwd /app.
+        - replace a known test.sh with a hardened copy (_harden_verifier_tests).
+        The agent's code and the packages it installed stay importable by the tests.
+
+        A process the agent left running can still act during verification (e.g. recreate
+        files after these checks): only killing the agent's processes would stop it.
         """
         # The agent runs as the same user, so it can make rm fail: with `chmod 555 /tests`, a
         # planted conftest.py stays while cp still overwrites the test files it pre-created.
@@ -941,19 +1059,39 @@ class SingularityEnvironment(BaseEnvironment):
         self._harden_verifier_tests(staged_tests)
 
     def _harden_verifier_tests(self, staged_tests: Path) -> None:
-        """[CUSTOM] Make the staged copy of a known test.sh run `python3 -P -m pytest`.
+        """[CUSTOM] Replace the staged copy of a known test.sh with _HARDENED_TEST_RUNNER.
 
-        Only a test.sh whose SHA-256 is in _KNOWN_TEST_RUNNERS_SHA256 is edited; any other
+        Same steps, output and reward as the original, but:
+        - pip runs with a new empty $HOME, so the agent's ~/.local and pip configuration play
+          no part in installing pytest and the test requirements;
+        - pytest runs under `python3 -P -s`: the cwd /app and the agent's user site are
+          appended at the end of sys.path (still importable, but they cannot shadow the
+          stdlib, pytest or the image's packages) and the user site's usercustomize.py and
+          .pth files do not run;
+        - only pytest plugins installed outside the agent's user site are loaded;
+        - `-c /dev/null --rootdir=/tests --confcutdir=/tests`: no pytest.ini or conftest.py
+          above /tests.
+        Only a test.sh whose SHA-256 is in _KNOWN_TEST_RUNNERS_SHA256 is replaced; any other
         runs unchanged, with a warning. The task store is never modified.
+
+        It relies on the agent not being able to write the image's files, true only without
+        --fakeroot (singularity_fakeroot: false): the image is root-owned and the agent runs
+        as the host uid. Under --fakeroot the agent is root in the container and can replace
+        the image's pytest, plugins or site-packages, which this does not protect against.
         """
         test_sh = staged_tests / "test.sh"
         if not test_sh.exists():
             return
         content = test_sh.read_bytes()
         if hashlib.sha256(content).hexdigest() not in _KNOWN_TEST_RUNNERS_SHA256:
-            self.logger.warning(f"{test_sh.name} is not a known test runner: running it unchanged (no -P)")
+            self.logger.warning(f"{test_sh.name} is not a known test runner: running it unchanged (not hardened)")
             return
-        test_sh.write_bytes(content.replace(_PYTEST_INVOCATION, _PYTEST_INVOCATION_SAFE_PATH, 1))
+        if self._fakeroot:
+            self.logger.warning(
+                "singularity_fakeroot is on: the agent can write the image's site-packages, "
+                "so the hardened test runner does not keep it from replacing pytest"
+            )
+        test_sh.write_text(_HARDENED_TEST_RUNNER)
 
     async def download_file(self, source_path: str, target_path: Path | str) -> None:
         """Download a file from the container via staging directory."""
