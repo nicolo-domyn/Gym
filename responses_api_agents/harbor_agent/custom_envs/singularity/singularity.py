@@ -916,15 +916,22 @@ class SingularityEnvironment(BaseEnvironment):
         agent's inspect.py or pytest.py replaces the real module), and /logs/verifier is a
         host directory (a reward file left there counts if test.sh exits before writing
         its own). Before the tests are copied in:
-        - remove /tests, which the task images do not ship;
+        - remove /tests, which the task images do not ship (verification fails if it cannot);
         - remove reward and report files from the verifier directory;
         - run pytest with -P (no cwd on sys.path) via _harden_verifier_tests.
         Tests that import the agent's code add /app to sys.path themselves, and processes
         they start still inherit the cwd /app.
         """
-        result = await self.exec(f"rm -rf {EnvironmentPaths.tests_dir}")
+        # The agent runs as the same user, so it can make rm fail: with `chmod 555 /tests`, a
+        # planted conftest.py stays while cp still overwrites the test files it pre-created.
+        # Permissions are restored first, and a /tests that is still there aborts verification.
+        tests_dir = EnvironmentPaths.tests_dir
+        result = await self.exec(
+            f"chmod -R u+rwX {tests_dir} 2>/dev/null; rm -rf {tests_dir} && test ! -e {tests_dir}"
+        )
         if result.return_code != 0:
-            self.logger.warning(f"Could not clear {EnvironmentPaths.tests_dir} before verification")
+            error_output = result.stderr or result.stdout or "<no output>"
+            raise RuntimeError(f"Could not clear {tests_dir} before verification: {error_output}")
         for path in (
             self.trial_paths.reward_text_path,
             self.trial_paths.reward_json_path,

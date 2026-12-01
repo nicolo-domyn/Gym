@@ -1,3 +1,5 @@
+import asyncio
+import time
 from concurrent.futures.process import BrokenProcessPool
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -133,6 +135,14 @@ class TestApp:
         assert result.delegated_response is None
         server.server_client.post.assert_not_called()
 
+    @pytest.mark.parametrize("expected_answer", ["C", " C ", "{C}", "\\text{C}"])
+    async def test_verify_normalizes_expected_answer(self, expected_answer) -> None:
+        server = BraveSearchResourcesServer(config=self._config(), server_client=MagicMock(spec=ServerClient))
+        request = self._verify_request(expected_answer=expected_answer, assistant_text="\\boxed{\\textbf{C}}")
+        result = await server.verify(request)
+        assert result.reward == 1.0
+        assert result.parsed_option == "C"
+
     async def test_verify_delegates_to_configured_verifier(self) -> None:
         config = self._config()
         config.default_verifier = "box_parser"
@@ -258,6 +268,8 @@ class TestBrowse:
         server = BraveSearchResourcesServer(config=TestApp()._config(), server_client=MagicMock(spec=ServerClient))
         yield server
         server._shutdown_extract_pool()
+        for pool in list(server._retired_extract_pools):
+            server._kill_extract_pool(pool)
 
     def _mock_transport(self, monkeypatch, handler) -> None:
         real_client = httpx.AsyncClient
@@ -360,6 +372,31 @@ class TestBrowse:
         self._mock_transport(monkeypatch, handler)
         response = await server.browse(BaseGetPageContentRequest(url="http://93.184.215.14/a.pdf"))
         assert response.page_content == "Error: could not extract the page text in time"
+        # The pool whose job timed out is retired: the next call gets a fresh one.
+        assert server._extract_pool is None
+        assert len(server._retired_extract_pools) == 1
+
+    async def test_retired_extraction_pool_workers_are_killed(self, server, monkeypatch) -> None:
+        monkeypatch.setattr("resources_servers.brave_search.app._EXTRACT_POOL_KILL_GRACE_SEC", 0.0)
+        server.config.browse_extract_timeout_sec = 0.5
+        pool = server._get_extract_pool()
+        stuck = asyncio.get_running_loop().run_in_executor(pool, time.sleep, 60)
+        while not pool._processes:
+            await asyncio.sleep(0.05)
+        workers = list(pool._processes.values())
+
+        server._retire_extract_pool(pool)
+        server._retire_extract_pool(pool)  # a second timeout on the same pool changes nothing
+        assert server._extract_pool is None
+        assert server._get_extract_pool() is not pool
+        assert server._retired_extract_pools == {pool}
+
+        deadline = time.monotonic() + 10
+        while any(worker.is_alive() for worker in workers) and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        assert not any(worker.is_alive() for worker in workers)
+        assert server._retired_extract_pools == set()
+        await asyncio.wait_for(asyncio.gather(stuck, return_exceptions=True), timeout=10)
 
     async def test_browse_recreates_broken_extraction_pool(self, server, monkeypatch) -> None:
         broken = MagicMock()

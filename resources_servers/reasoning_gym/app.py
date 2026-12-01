@@ -40,13 +40,105 @@ logger = logging.getLogger(__name__)
 
 # [CUSTOM-REASONING-GYM-SCORING 2026-11-27] Answer extraction and normalization helpers, see
 # ReasoningGymResourcesServer.verify() for how they combine.
-# Last <answer>...</answer> whose body contains no other "<answer>", so a literal mention of the
-# tag earlier in the text ("I'll wrap it in <answer> tags: <answer>3</answer>") can't swallow it.
+# <answer>...</answer> whose body contains no other "<answer>", so a literal mention of the tag
+# earlier in the text ("I'll wrap it in <answer> tags: <answer>3</answer>") can't swallow it.
 _ANSWER_TAG_RE = re.compile(r"<answer>((?:(?!<answer>).)*?)</answer>", re.DOTALL)
 # Plain decimal numeral without leading zeros, so "0101" (a bit string) never parses as 101.
 _PLAIN_DECIMAL_RE = re.compile(r"[+-]?(?:0|[1-9]\d*)(?:\.\d+)?")
 _APPROX_PREFIX_RE = re.compile(r"^(?:≈|~|\\approx)\s*")
 _EXACT_SCORE = 1.0 - 1e-9
+
+
+# [CUSTOM-REASONING-GYM-SCORING 2026-11-30] Replacements for library scorers that reward
+# answers the model did not earn (PR review):
+# - game_of_life_halting compares bool() of two strings, True for any non-empty answer, so
+#   "I have no idea." scored 1.0 whatever the correct answer;
+# - gsm_symbolic grades the first number in the text: "The 3 boxes hold 288" is graded on the 3,
+#   "288 ... wait, that's wrong" scores 1.0. Only a bare number is graded now.
+def _score_game_of_life_halting(answer: str, entry: Dict[str, Any]) -> float:
+    return 1.0 if answer.strip().lower() == str(entry["answer"]).strip().lower() else 0.0
+
+
+def _score_gsm_symbolic(answer: str, entry: Dict[str, Any]) -> float:
+    if not _PLAIN_DECIMAL_RE.fullmatch(answer.strip()):
+        return 0.0
+    return reasoning_gym.get_score_answer_fn("gsm_symbolic")(answer=answer.strip(), entry=entry)
+
+
+# The library scorers below pick the answer out of free text and ignore the rest, so a retracted
+# ("<grid> ... wait, that's wrong") or hedged ("<grid> or <other grid>") answer still scored 1.0.
+# They now get the library's score only when the answer is nothing but the expected format.
+_GRID_INT_LINE_RE = re.compile(r"[+-]?\d+(?:\s+[+-]?\d+)*")
+_GRID_BIT_LINE_RE = re.compile(r"[01](?:[\s,]*[01])*")  # kakurasu's parser keeps only the 0/1 characters
+_SOKOBAN_MOVES_RE = re.compile(r"[UDLR](?:\s*[UDLR])*")
+
+
+_CODE_FENCE_RE = re.compile(r"```[\w-]*")
+
+
+def _answer_lines(answer: str) -> str:
+    """The answer's non-empty lines, without the ``` lines of a code block (5 of 10 correct survo
+    grids in all-staged-v0 came in one). kakurasu's parser reads a fence or blank line as an
+    empty grid row, so a correct grid with either scored 0."""
+    lines = (line.strip() for line in answer.strip().splitlines())
+    return "\n".join(line for line in lines if line and not _CODE_FENCE_RE.fullmatch(line))
+
+
+def _only_lines(answer: str, line_re: re.Pattern) -> bool:
+    """True if every non-empty line matches line_re."""
+    lines = [line.strip() for line in answer.strip().splitlines() if line.strip()]
+    return bool(lines) and all(line_re.fullmatch(line) for line in lines)
+
+
+def _only_knights_knaves_assignments(answer: str, entry: Dict[str, Any]) -> bool:
+    """True if the answer is only "<name> is a <role>" statements, one for each of the puzzle's names.
+
+    Same tokenization as the library's KnightsKnavesDataset._normalize_answer, which skips
+    "is"/"a"/"an"/"and" and pairs each role with the word before it; here any other word in
+    between (a second name in a row, "or", "wait", ...) rejects the answer. The names must be the
+    puzzle's: otherwise "Amelia is a hero, nope a villain" reads "nope" as a name and gets partial
+    credit.
+    """
+    from reasoning_gym.logic.knights_knaves import VALID_ROLES, KnightsKnavesDataset
+
+    text = answer.lower()
+    for char in ".,;:()":
+        text = text.replace(char, " ")
+    names, current = [], None
+    for token in text.split():
+        if token in ("is", "a", "an", "and"):
+            continue
+        if token in VALID_ROLES:
+            if current is None:
+                return False
+            names.append(current)
+            current = None
+        elif current is not None:
+            return False
+        else:
+            current = token
+    puzzle_names = {name for name, _ in KnightsKnavesDataset._normalize_answer(entry["answer"])}
+    return current is None and len(names) == len(set(names)) and set(names) == puzzle_names
+
+
+def _score_if_only(task_name: str, is_only_answer) -> Any:
+    def score(answer: str, entry: Dict[str, Any]) -> float:
+        answer = _answer_lines(answer)
+        if not is_only_answer(answer, entry):
+            return 0.0
+        return reasoning_gym.get_score_answer_fn(task_name)(answer=answer, entry=entry)
+
+    return score
+
+
+_SCORER_OVERRIDES = {
+    "game_of_life_halting": _score_game_of_life_halting,
+    "gsm_symbolic": _score_gsm_symbolic,
+    "knights_knaves": _score_if_only("knights_knaves", _only_knights_knaves_assignments),
+    "survo": _score_if_only("survo", lambda a, e: _only_lines(a, _GRID_INT_LINE_RE)),
+    "kakurasu": _score_if_only("kakurasu", lambda a, e: _only_lines(a, _GRID_BIT_LINE_RE)),
+    "sokoban": _score_if_only("sokoban", lambda a, e: _only_lines(a, _SOKOBAN_MOVES_RE)),
+}
 
 
 class ReasoningGymResourcesServerConfig(BaseResourcesServerConfig):
@@ -96,16 +188,6 @@ class ReasoningGymResourcesServerConfig(BaseResourcesServerConfig):
 
     # When True, skip replaying session history after sandbox worker restarts.
     disable_session_restore: bool = False
-
-    # [CUSTOM-REASONING-GYM-SCORING 2026-11-27] Agentic rollout audit (items #16/#32).
-    # Only the last <answer> tag of the final assistant message is graded. Without a tag, a bare
-    # final message or its last \boxed{} still counts, but only for full credit (many questions say
-    # "respond with only your answer", which contradicts the system prompt's <answer> requirement).
-    # True disables that fallback: no tag, no reward.
-    strict_answer_tag: bool = False
-    # reasoning_gym scorers hand out 0.01-0.05 for any (even unparseable) answer; rewards below
-    # this are set to 0 so GRPO doesn't reward format alone. 0 disables it.
-    min_reward: float = 0.06
 
     @model_validator(mode="after")
     def _check_proxy_timeout(self) -> "ReasoningGymResourcesServerConfig":
@@ -380,25 +462,21 @@ class ReasoningGymResourcesServer(SimpleResourcesServer):
         # [CUSTOM-REASONING-GYM-SCORING 2026-11-27] Previously all assistant messages were
         # concatenated and, with no <answer> tag (31% of audited rollouts), the whole text was
         # graded: the default scorer's substring credit plus the 0.01-0.05 floor many scorers give
-        # to any answer rewarded format, not solving. Now only the final message counts, the
-        # untagged fallback earns full credit or nothing, and floor credit is zeroed.
+        # to any answer rewarded format, not solving. Now only the <answer> tag of the final
+        # message is graded; without one, or with more than one, the reward is 0 (no fallback to the whole message or a
+        # \boxed{}: the system prompt says format instructions in the question apply inside the tags).
+        # [CUSTOM-REASONING-GYM-SCORING 2026-11-30] The reward is binary: 1 for a fully correct
+        # answer, else 0 (`score` keeps the scorer's value). Partial credit was reachable only with
+        # a tag, and much of it is noise: the default scorer's substring credit (oracle "42":
+        # "<answer>42 or 43</answer>" scored 0.25) and the 0.01-0.05 floor for any answer.
         final_text = self._final_message_text(body.response)
         model_answer = self._extract_tagged_answer(final_text)
         score = 0.0
         if model_answer is not None:
             model_answer = self._normalize_answer(model_answer, body.answer)
             score = self._score(task_name, model_answer, entry)
-        elif final_text and not self.config.strict_answer_tag:
-            for candidate in (final_text.strip(), self._last_boxed(final_text)):
-                if not candidate:
-                    continue
-                candidate = self._normalize_answer(candidate, body.answer)
-                candidate_score = self._score(task_name, candidate, entry)
-                if candidate_score >= _EXACT_SCORE:
-                    model_answer, score = candidate, candidate_score
-                    break
 
-        reward = score if score >= self.config.min_reward else 0.0
+        reward = 1.0 if score >= _EXACT_SCORE else 0.0
 
         return ReasoningGymVerifyResponse(
             **body.model_dump(),
@@ -412,7 +490,7 @@ class ReasoningGymResourcesServer(SimpleResourcesServer):
     @staticmethod
     def _score(task_name: str, answer: str, entry: Dict[str, Any]) -> float:
         try:
-            score_fn = reasoning_gym.get_score_answer_fn(task_name)
+            score_fn = _SCORER_OVERRIDES.get(task_name) or reasoning_gym.get_score_answer_fn(task_name)
             return float(score_fn(answer=answer, entry=entry))
         except Exception as e:
             logger.warning(f"Error scoring answer for task {task_name}: {e}")
@@ -439,24 +517,11 @@ class ReasoningGymResourcesServer(SimpleResourcesServer):
     def _extract_tagged_answer(text: Optional[str]) -> Optional[str]:
         if not text:
             return None
+        # [CUSTOM-REASONING-GYM-SCORING 2026-12-01] Exactly one tag: several answers ("Draft
+        # <answer>1</answer> ... final <answer>2</answer>") are not graded, so the policy can't
+        # list attempts and get the last one graded (7 of 2285 tagged audited rollouts had more).
         matches = _ANSWER_TAG_RE.findall(text)
-        return matches[-1].strip() if matches else None
-
-    @staticmethod
-    def _last_boxed(text: str) -> Optional[str]:
-        """Content of the last \\boxed{...}, with balanced braces (e.g. \\boxed{\\frac{1}{2}})."""
-        start = text.rfind("\\boxed{")
-        if start < 0:
-            return None
-        depth = 0
-        for i in range(start + len("\\boxed"), len(text)):
-            if text[i] == "{":
-                depth += 1
-            elif text[i] == "}":
-                depth -= 1
-                if depth == 0:
-                    return text[start + len("\\boxed{") : i].strip()
-        return None
+        return matches[0].strip() if len(matches) == 1 else None
 
     @staticmethod
     def _normalize_answer(answer: str, oracle: Optional[str]) -> str:

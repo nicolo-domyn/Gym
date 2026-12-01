@@ -89,7 +89,7 @@ class TestApp:
         dataset = reasoning_gym.create_dataset("knights_knaves", size=1, seed=42)
         entry = dataset[0]
 
-        response = self._create_response(text=entry["answer"], msg_id="test_msg_1")
+        response = self._create_response(text=f"<answer>{entry['answer']}</answer>", msg_id="test_msg_1")
 
         verify_request = ReasoningGymVerifyRequest(
             responses_create_params=NeMoGymResponseCreateParamsNonStreaming(
@@ -134,7 +134,9 @@ class TestApp:
             dataset = reasoning_gym.create_dataset(task_name, size=1, seed=42)
             entry = dataset[0]
 
-            response = self._create_response(text=entry["answer"], msg_id=f"test_msg_{task_name}")
+            response = self._create_response(
+                text=f"<answer>{entry['answer']}</answer>", msg_id=f"test_msg_{task_name}"
+            )
 
             verify_request = ReasoningGymVerifyRequest(
                 responses_create_params=NeMoGymResponseCreateParamsNonStreaming(
@@ -269,12 +271,24 @@ class TestScoring:
         assert result.extracted_answer == entry["answer"]
 
     @pytest.mark.asyncio
-    async def test_last_tag_wins_and_literal_tag_mention_ignored(self) -> None:
+    async def test_literal_tag_mention_ignored(self) -> None:
         entry = self._entry("leg_counting")
-        text = f"I'll wrap it in <answer> tags. Draft <answer>999</answer>, final <answer>{entry['answer']}</answer>"
+        text = f"I'll wrap it in <answer> tags. Final: <answer>{entry['answer']}</answer>"
         result, _ = await self._verify(self._server(), "leg_counting", [_message(text)], entry)
         assert result.extracted_answer == entry["answer"]
         assert result.reward == 1.0
+
+    @pytest.mark.asyncio
+    async def test_more_than_one_tag_scores_zero(self) -> None:
+        """Several answers are not graded, even when the last one is right."""
+        entry = self._entry("leg_counting")
+        for text in (
+            f"Draft <answer>999</answer>, final <answer>{entry['answer']}</answer>",
+            f"<answer>{entry['answer']}</answer> <answer>{entry['answer']}</answer>",
+        ):
+            result, _ = await self._verify(self._server(), "leg_counting", [_message(text)], entry)
+            assert result.extracted_answer is None
+            assert result.reward == 0.0
 
     @pytest.mark.asyncio
     async def test_answer_before_more_tool_use_is_not_final(self) -> None:
@@ -298,17 +312,22 @@ class TestScoring:
         assert result.reward == 0.0
 
     @pytest.mark.asyncio
-    async def test_bare_exact_answer_gets_full_credit(self) -> None:
-        """Questions often say "respond with only your answer": a bare exact answer still counts."""
+    async def test_untagged_exact_answer_scores_zero(self) -> None:
+        """Only the <answer> tag is graded: a bare exact answer and a \\boxed{} one score 0."""
         entry = self._entry("leg_counting")
-        result, _ = await self._verify(self._server(), "leg_counting", [_message(f"\n\n{entry['answer']}")], entry)
-        assert result.reward == 1.0
+        for text in (entry["answer"], f"\n\n{entry['answer']}", f"Final: \\boxed{{{entry['answer']}}}"):
+            result, _ = await self._verify(self._server(), "leg_counting", [_message(text)], entry)
+            assert result.reward == 0.0
+            assert result.extracted_answer is None
 
     @pytest.mark.asyncio
-    async def test_bare_answer_rejected_in_strict_mode(self) -> None:
+    async def test_tagged_substring_credit_is_not_rewarded(self) -> None:
+        """The default scorer gives len(oracle)/len(answer) when the oracle is a substring: 0 reward."""
         entry = self._entry("leg_counting")
-        server = self._server(strict_answer_tag=True)
-        result, _ = await self._verify(server, "leg_counting", [_message(entry["answer"])], entry)
+        other = int(entry["answer"]) + 1
+        text = f"<answer>{entry['answer']} or {other}</answer>"
+        result, _ = await self._verify(self._server(), "leg_counting", [_message(text)], entry)
+        assert 0.0 < result.score < 1.0
         assert result.reward == 0.0
 
     @pytest.mark.asyncio
@@ -320,16 +339,138 @@ class TestScoring:
         assert result.reward == 0.0
 
     @pytest.mark.asyncio
-    async def test_untagged_last_balanced_boxed(self) -> None:
-        entry = self._entry("leg_counting")
-        text = f"First guess \\boxed{{1}}. Final: \\boxed{{{entry['answer']}}}"
-        result, _ = await self._verify(self._server(), "leg_counting", [_message(text)], entry)
+    @pytest.mark.parametrize(
+        "text, expected_reward",
+        [
+            ("<answer>{answer}</answer>", 1.0),
+            ("<answer> {lower} </answer>", 1.0),
+            ("<answer>{other}</answer>", 0.0),
+            ("<answer>I have no idea.</answer>", 0.0),
+            ("I have no idea.", 0.0),  # the library scorer gave 1.0 to any non-empty answer
+        ],
+    )
+    async def test_game_of_life_halting_needs_the_right_answer(self, text, expected_reward) -> None:
+        entry = self._entry("game_of_life_halting")
+        other = "False" if entry["answer"] == "True" else "True"
+        text = text.format(answer=entry["answer"], lower=entry["answer"].lower(), other=other)
+        result, _ = await self._verify(self._server(), "game_of_life_halting", [_message(text)], entry)
+        assert result.reward == expected_reward
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "text, expected_reward",
+        [
+            ("<answer>{answer}</answer>", 1.0),
+            ("<answer>The 3 boxes hold {answer} in total</answer>", 0.0),  # was graded on the 3
+            ("Final answer: {answer}. Wait, that's wrong.", 0.0),  # the retraction scored 1.0
+        ],
+    )
+    async def test_gsm_symbolic_grades_only_a_bare_number(self, text, expected_reward) -> None:
+        entry = self._entry("gsm_symbolic")
+        text = text.format(answer=entry["answer"])
+        result, _ = await self._verify(self._server(), "gsm_symbolic", [_message(text)], entry)
+        assert result.reward == expected_reward
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("task_name", ["knights_knaves", "survo", "kakurasu", "sokoban"])
+    @pytest.mark.parametrize("seed", [1, 2, 3, 4, 5])
+    @pytest.mark.parametrize(
+        "template, expected_reward",
+        [
+            ("<answer>{answer}</answer>", 1.0),
+            ("<answer>\n{answer}\n</answer>", 1.0),
+            ("{answer}", 0.0),  # untagged: only the tag is graded
+            ("<answer>\n```\n{answer}\n```\n</answer>", 1.0),  # in a code block
+            ("<answer>{answer}\nWait, that's wrong.</answer>", 0.0),  # retracted: was 1.0
+            ("<answer>Either\n{answer}\nor something else</answer>", 0.0),  # hedged: was 1.0
+        ],
+    )
+    async def test_answer_must_be_only_the_expected_format(self, task_name, seed, template, expected_reward) -> None:
+        entry = self._entry(task_name, seed=seed)
+        text = template.format(answer=entry["answer"])
+        result, _ = await self._verify(self._server(), task_name, [_message(text)], entry)
+        assert result.reward == expected_reward
+
+    @staticmethod
+    def _flip_roles(text: str) -> str:
+        """knights_knaves text with every role swapped (knight <-> knave, hero <-> villain, ...)."""
+        from reasoning_gym.logic.knights_knaves import KNIGHT_KNAVE_PAIRS
+
+        swap = {}
+        for pair in KNIGHT_KNAVE_PAIRS:
+            good, bad = pair[0].split()[1], pair[1].split()[1]
+            swap[good], swap[bad] = bad, good
+        flipped = " ".join(
+            swap.get(word.rstrip(".,"), word.rstrip(".,")) + word[len(word.rstrip(".,")) :] for word in text.split()
+        )
+        assert flipped != text
+        return flipped
+
+    @staticmethod
+    def _wrong_answer(task_name: str, entry: dict) -> str:
+        if task_name == "knights_knaves":
+            return TestScoring._flip_roles(entry["answer"])
+        rows = entry["answer"].strip().split("\n")  # survo / kakurasu: same rows, wrong order
+        return "\n".join(rows[1:] + rows[:1])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("task_name", ["knights_knaves", "survo", "kakurasu"])
+    @pytest.mark.parametrize("seed", [1, 2, 3, 4, 5])
+    @pytest.mark.parametrize("between", ["\nWait, no:\n", "\n"])  # with or without a retraction in words
+    async def test_right_then_wrong_answer_scores_zero(self, task_name, seed, between) -> None:
+        entry = self._entry(task_name, seed=seed)
+        text = f"<answer>{entry['answer']}{between}{self._wrong_answer(task_name, entry)}</answer>"
+        result, _ = await self._verify(self._server(), task_name, [_message(text)], entry)
+        assert result.reward == 0.0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("seed", [1, 2, 3, 4, 5])
+    async def test_sokoban_moves_after_a_retraction_score_zero(self, seed) -> None:
+        """Without words in between, two lines of moves are one longer sequence: the simulator decides."""
+        entry = self._entry("sokoban", seed=seed)
+        text = f"<answer>{entry['answer']}\nWait, no:\n{entry['answer'][::-1]}</answer>"
+        result, _ = await self._verify(self._server(), "sokoban", [_message(text)], entry)
+        assert result.reward == 0.0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("seed", [1, 2, 3, 4, 5])
+    async def test_knights_knaves_rejects_a_word_read_as_a_name(self, seed) -> None:
+        """In "<right statement>, nope a <other role>" the library reads "nope" as a name (was 0.65)."""
+        entry = self._entry("knights_knaves", seed=seed)
+        first = entry["answer"].split(",")[0]
+        other_role = self._flip_roles(first).split()[-1]
+        text = f"<answer>{first}, nope a {other_role}</answer>"
+        result, _ = await self._verify(self._server(), "knights_knaves", [_message(text)], entry)
+        assert result.reward == 0.0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("task_name", ["survo", "kakurasu"])
+    @pytest.mark.parametrize("seed", [1, 2, 3, 4, 5])
+    async def test_grid_with_blank_lines_between_rows(self, task_name, seed) -> None:
+        entry = self._entry(task_name, seed=seed)
+        text = "<answer>" + "\n\n".join(entry["answer"].strip().split("\n")) + "</answer>"
+        result, _ = await self._verify(self._server(), task_name, [_message(text)], entry)
         assert result.reward == 1.0
 
-    def test_last_boxed_handles_nested_braces(self) -> None:
-        assert ReasoningGymResourcesServer._last_boxed("x \\boxed{a} y \\boxed{\\frac{1}{2}} z") == "\\frac{1}{2}"
-        assert ReasoningGymResourcesServer._last_boxed("\\boxed{unclosed") is None
-        assert ReasoningGymResourcesServer._last_boxed("no box") is None
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("seed", [1, 2, 3, 4, 5])
+    async def test_kakurasu_grid_with_commas(self, seed) -> None:
+        entry = self._entry("kakurasu", seed=seed)
+        grid = "\n".join(row.replace(" ", ", ") for row in entry["answer"].strip().split("\n"))
+        result, _ = await self._verify(self._server(), "kakurasu", [_message(f"<answer>{grid}</answer>")], entry)
+        assert result.reward == 1.0
+
+    @pytest.mark.asyncio
+    async def test_partial_credit_is_not_rewarded(self) -> None:
+        """knights_knaves gives 0.3 + 0.7 * matching/n for a clean, partly wrong answer: the reward is binary."""
+        entry = next(e for e in reasoning_gym.create_dataset("knights_knaves", size=20, seed=7) if "," in e["answer"])
+        first, rest = entry["answer"].split(",", 1)
+        flipped = self._flip_roles(first)
+        result, _ = await self._verify(
+            self._server(), "knights_knaves", [_message(f"<answer>{flipped},{rest}</answer>")], entry
+        )
+        assert 0.0 < result.score < 1.0
+        assert result.reward == 0.0
 
     @pytest.mark.asyncio
     async def test_floor_credit_zeroed(self) -> None:
@@ -337,11 +478,6 @@ class TestScoring:
         result, _ = await self._verify(self._server(), "puzzle24", [_message("<answer>banana</answer>")])
         assert result.score == pytest.approx(0.01)
         assert result.reward == 0.0
-
-    @pytest.mark.asyncio
-    async def test_floor_threshold_can_be_disabled(self) -> None:
-        result, _ = await self._verify(self._server(min_reward=0.0), "puzzle24", [_message("<answer>banana</answer>")])
-        assert result.reward == pytest.approx(0.01)
 
     @pytest.mark.asyncio
     async def test_no_final_message_scores_zero(self) -> None:

@@ -36,7 +36,7 @@ import trafilatura
 from fastapi import FastAPI
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from nemo_gym.base_resources_server import (
     BaseResourcesServerConfig,
@@ -325,6 +325,11 @@ def _extract_page_text(
     return trafilatura.extract(text)
 
 
+# Extra wait, on top of browse_extract_timeout_sec, before the workers of a retired extraction
+# pool are killed (see BraveSearchResourcesServer._retire_extract_pool).
+_EXTRACT_POOL_KILL_GRACE_SEC = 1.0
+
+
 class BraveSearchResourcesServer(SimpleResourcesServer):
     config: BraveSearchResourcesServerConfig
 
@@ -333,6 +338,8 @@ class BraveSearchResourcesServer(SimpleResourcesServer):
     _mcp_process: Optional[subprocess.Popen] = None
     _rate_limiter: Optional["RateLimiter"] = None
     _extract_pool: Optional[ProcessPoolExecutor] = None
+    # Pools retired after a timeout, until their workers are killed.
+    _retired_extract_pools: set = PrivateAttr(default_factory=set)
 
     def _get_extract_pool(self) -> ProcessPoolExecutor:
         if self._extract_pool is None:
@@ -347,6 +354,32 @@ class BraveSearchResourcesServer(SimpleResourcesServer):
         if self._extract_pool is not None:
             self._extract_pool.shutdown(wait=False, cancel_futures=True)
             self._extract_pool = None
+
+    def _retire_extract_pool(self, pool: ProcessPoolExecutor) -> None:
+        """Stops using pool after one of its jobs timed out, and later kills its workers.
+
+        wait_for() gives up on a job but cannot stop it, so a few slow pages could occupy every
+        worker and make all later extractions time out. The next call gets a fresh pool. Every
+        job sent to this one started its browse_extract_timeout_sec countdown before now, so
+        once that time has passed each has finished or been given up on, and killing the
+        workers interrupts no request.
+        """
+        if pool in self._retired_extract_pools:
+            return
+        if self._extract_pool is pool:
+            self._extract_pool = None
+        self._retired_extract_pools.add(pool)
+        asyncio.get_running_loop().call_later(
+            self.config.browse_extract_timeout_sec + _EXTRACT_POOL_KILL_GRACE_SEC, self._kill_extract_pool, pool
+        )
+
+    def _kill_extract_pool(self, pool: ProcessPoolExecutor) -> None:
+        self._retired_extract_pools.discard(pool)
+        # _processes is private (Python 3.14 adds a public kill_workers()); shutdown() clears it.
+        processes = list((pool._processes or {}).values())
+        pool.shutdown(wait=False, cancel_futures=True)
+        for process in processes:
+            process.kill()
 
     def setup_webserver(self) -> FastAPI:
         app = super().setup_webserver()
@@ -383,6 +416,8 @@ class BraveSearchResourcesServer(SimpleResourcesServer):
                 await self._close_mcp_session()
                 self._stop_local_mcp_server()
                 self._shutdown_extract_pool()
+                for pool in list(self._retired_extract_pools):
+                    self._kill_extract_pool(pool)
 
         app.router.lifespan_context = lifespan_wrapper
 
@@ -587,10 +622,11 @@ class BraveSearchResourcesServer(SimpleResourcesServer):
                 return BaseGetPageContentResponse(
                     page_content=f"Error: HTTP {response.status_code} {response.reason_phrase}"
                 )
+            pool = self._get_extract_pool()
             try:
                 text = await asyncio.wait_for(
                     asyncio.get_running_loop().run_in_executor(
-                        self._get_extract_pool(),
+                        pool,
                         _extract_page_text,
                         response.content,
                         response.headers.get("content-type", ""),
@@ -600,13 +636,15 @@ class BraveSearchResourcesServer(SimpleResourcesServer):
                     timeout=self.config.browse_extract_timeout_sec,
                 )
             except TimeoutError:
-                # The worker keeps going until it is done (bounded by browse_max_pdf_pages).
+                # The worker keeps going: the pool is retired, and its workers killed later.
                 logger.warning(f"brave_search.browse() text extraction timed out for url={body.url!r}")
+                self._retire_extract_pool(pool)
                 return BaseGetPageContentResponse(page_content="Error: could not extract the page text in time")
             except BrokenProcessPool:
                 # A worker died (e.g. killed for memory): the pool rejects all work from now on.
                 logger.error(f"brave_search.browse() extraction pool broke on url={body.url!r}; recreating it")
-                self._shutdown_extract_pool()
+                if self._extract_pool is pool:
+                    self._shutdown_extract_pool()
                 return BaseGetPageContentResponse(page_content="Error: could not extract the page text")
             if not text:
                 return BaseGetPageContentResponse(page_content="No text found")
@@ -637,7 +675,8 @@ class BraveSearchResourcesServer(SimpleResourcesServer):
         verifier_type = body.verifier_type or self.config.default_verifier
 
         if verifier_type == self.config.default_verifier:
-            expected_answer = body.expected_answer
+            # Normalized like the response, so an expected "{C}" or "C " still matches.
+            expected_answer = _normalize_option(body.expected_answer)
             response_text = _extract_last_assistant_text(body)
             parsed_option = _normalize_option(box_parser(response_text))
             reward = 1.0 if parsed_option == expected_answer else 0.0

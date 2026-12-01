@@ -49,10 +49,6 @@ reasoning_gym:
       # Must exceed exec_timeout_s above, or the proxy cuts off (and retries) running code.
       sandbox_proxy_request_timeout_s: 150
 
-      # [CUSTOM-REASONING-GYM-SCORING 2026-11-27] see ReasoningGymResourcesServerConfig in app.py.
-      strict_answer_tag: false
-      min_reward: 0.06
-
       # Disable session replay after sandbox worker restarts (improves stability)
       disable_session_restore: true
 reasoning_gym_simple_agent:
