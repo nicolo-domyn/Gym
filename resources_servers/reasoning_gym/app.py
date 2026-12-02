@@ -463,8 +463,9 @@ class ReasoningGymResourcesServer(SimpleResourcesServer):
         # concatenated and, with no <answer> tag (31% of audited rollouts), the whole text was
         # graded: the default scorer's substring credit plus the 0.01-0.05 floor many scorers give
         # to any answer rewarded format, not solving. Now only the <answer> tag of the final
-        # message is graded; without one, or with more than one, the reward is 0 (no fallback to the whole message or a
-        # \boxed{}: the system prompt says format instructions in the question apply inside the tags).
+        # message is graded; without one, or with more than one, the reward is 0 (no fallback to
+        # the whole message or a \boxed{}: the system prompt says format instructions in the
+        # question apply inside the tags).
         # [CUSTOM-REASONING-GYM-SCORING 2026-11-30] The reward is binary: 1 for a fully correct
         # answer, else 0 (`score` keeps the scorer's value). Partial credit was reachable only with
         # a tag, and much of it is noise: the default scorer's substring credit (oracle "42":

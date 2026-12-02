@@ -59,10 +59,17 @@ Common `harbor_environment_kwargs` for this environment:
 - `singularity_force_pull`: force re-pull/re-convert the image instead of using cache.
 - `singularity_no_mount`: override/suppress selected Singularity default mounts.
 - `workdir`: override container working directory.
+- `singularity_scratch_dir`: host directory under which each container gets a fresh
+  scratch directory for its `/tmp` and `$HOME` (default: `$TMPDIR` or `/tmp`), removed
+  when the container stops.
 
 Singularity does not enforce cgroups-based memory limits on most HPC clusters (no
 systemd init). The environment runs a userspace memory watchdog that monitors PSS
-and kills the container at 95% of the task's configured `memory_mb`.
+against 95% of the task's configured `memory_mb`. Over that threshold it kills the
+largest agent processes first, as the kernel OOM killer would in a Docker cgroup, and
+kills the whole container only if that cannot bring usage back under the threshold
+(or after 50 kill rounds in one trial). Killed processes are counted in the
+`memory_process_kills` metric.
 
 ## Quick Start
 

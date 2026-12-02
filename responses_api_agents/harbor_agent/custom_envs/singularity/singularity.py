@@ -1021,8 +1021,9 @@ class SingularityEnvironment(BaseEnvironment):
 
         The agent can write anywhere the verifier later reads:
         - / is writable in the overlay: it can create /tests (e.g. a conftest.py), or a
-          /conftest.py or /pytest.ini, which pytest reads because / is the common ancestor
-          of the cwd /app and /tests;
+          /pytest.ini, which pytest finds because it looks for its configuration in /tests
+          and the directories above it. With one, / becomes the rootdir and a /conftest.py
+          is loaded too (with pytest < 8, even without a configuration file);
         - /app is the cwd of test.sh: `python3 -m pytest` puts it first on sys.path, so an
           agent's inspect.py or pytest.py replaces the real module;
         - its $HOME is the verifier's too: test.sh pip-installs into ~/.local (the image's

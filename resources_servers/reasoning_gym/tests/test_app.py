@@ -219,9 +219,7 @@ class TestApp:
 
 
 def _message(text: str, msg_id: str = "msg") -> NeMoGymResponseOutputMessage:
-    return NeMoGymResponseOutputMessage(
-        id=msg_id, content=[NeMoGymResponseOutputText(text=text, annotations=[])]
-    )
+    return NeMoGymResponseOutputMessage(id=msg_id, content=[NeMoGymResponseOutputText(text=text, annotations=[])])
 
 
 def _tool_call(call_id: str = "call_1") -> NeMoGymResponseFunctionToolCall:
@@ -245,8 +243,14 @@ class TestScoring:
         if entry is None:
             entry = reasoning_gym.create_dataset(task_name, size=1, seed=seed)[0]
         response = NeMoGymResponse(
-            id="resp", created_at=0.0, model="m", object="response", output=output,
-            parallel_tool_calls=False, tool_choice="auto", tools=[],
+            id="resp",
+            created_at=0.0,
+            model="m",
+            object="response",
+            output=output,
+            parallel_tool_calls=False,
+            tool_choice="auto",
+            tools=[],
         )
         request = ReasoningGymVerifyRequest(
             responses_create_params=NeMoGymResponseCreateParamsNonStreaming(
