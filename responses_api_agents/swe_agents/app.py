@@ -22,7 +22,6 @@ import re
 import shlex
 import shutil
 import sys
-import tarfile
 import threading
 import time
 import uuid
@@ -36,6 +35,7 @@ from subprocess import run as subprocess_run
 from traceback import format_exc
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 from urllib.parse import urlsplit
+from xml.sax.saxutils import escape
 
 import ray
 import tomlkit
@@ -1097,6 +1097,17 @@ REBENCH_DIR={rebench_dir} \
         # otherwise. Safe for both designs since the agent-side OpenHands harness already does
         # the equivalent deep-reset-to-base_commit in its own initialize_runtime().
         base_commit = instance_dict.get("base_commit", "")
+        # [CUSTOM-SWEREBENCH-EVAL-CONDA-ACTIVATE 2026-12-01] This eval script never activated
+        # the conda env (unlike the agent side), so install/test commands ran against the base
+        # system python -- `pytest: command not found`.
+        conda_env_name = (
+            "swebench_matterhorn" if self.config.problem_info["dataset_name"] == "SWE-rebench-V2" else "testbed"
+        )
+        conda_activate_cmd = (
+            f"if [ -d /opt/conda/envs/{conda_env_name} ]; then "
+            f". /opt/conda/etc/profile.d/conda.sh && conda activate {conda_env_name} || true; "
+            "fi"
+        )
         cmd = f"""#!/bin/bash
 set -e
 
@@ -1107,11 +1118,21 @@ date +\"%s.%N\" > {self.config.final_eval_apptainer_spinup_timestamp_mounted_fpa
 cd {eval_cd_target}
 git reset --hard {base_commit}
 
+# [CUSTOM-SWEREBENCH-PATCH-FROM-JSONL 2026-12-01] Was `git apply /root/patch.diff`, a
+# single-file bind mount that stayed empty inside the container. Read model_patch from output_for_eval_mounted_path instead.
+python3 -c "import json,sys; sys.stdout.write(json.load(open(sys.argv[1]))['model_patch'] or '')" \
+  {self.config.output_for_eval_mounted_path} > /tmp/model_patch.diff
+
 # Apply model patch
-git apply --reject --recount --ignore-space-change --whitespace=nowarn /root/patch.diff || true
+set +e
+git apply --reject --recount --ignore-space-change --whitespace=nowarn /tmp/model_patch.diff
+PATCH_APPLY_RC=$?
+set -e
 
 # Apply test patch
 git apply --reject --recount --ignore-space-change --whitespace=nowarn /root/test_patch.diff || true
+
+{conda_activate_cmd}
 
 # Run install commands (non-fatal, some may fail harmlessly)
 set +e
@@ -1120,6 +1141,7 @@ set -e
 
 # Run tests and write output to bind-mounted path (parsed on host, no python3 needed)
 mkdir -p /trajectories_mount/eval_results
+echo $PATCH_APPLY_RC > /trajectories_mount/eval_results/patch_apply_rc
 set +e
 (
 {test_block}
@@ -1149,6 +1171,14 @@ printf '{{"_test_completed": true, "exit_code": %d}}\\n' $TEST_EXIT \
         report_path = Path(report_file)
         test_output_path = report_path.parent / "test_output.log"
 
+        # [CUSTOM-SWEREBENCH-PATCH-APPLIED-METRIC 2026-12-01] Was hardcoded True regardless
+        # of whether `git apply` actually succeeded. Read the real exit code the eval script
+        # records (get_run_command's PATCH_APPLY_RC); a missing file counts as a failed apply.
+        patch_apply_rc_path = report_path.parent / "patch_apply_rc"
+        patch_successfully_applied = (
+            patch_apply_rc_path.exists() and patch_apply_rc_path.read_text().strip() == "0"
+        )
+
         instance_id = self.config.instance_id
         instance_dict = json.loads(self.config.problem_info["instance_dict"])
         install_config = instance_dict.get("install_config", {})
@@ -1159,7 +1189,7 @@ printf '{{"_test_completed": true, "exit_code": %d}}\\n' $TEST_EXIT \
                 instance_id: {
                     "resolved": False,
                     "patch_exists": True,
-                    "patch_successfully_applied": False,
+                    "patch_successfully_applied": patch_successfully_applied,
                     "error": "No test output produced inside container",
                 }
             }
@@ -1175,7 +1205,7 @@ printf '{{"_test_completed": true, "exit_code": %d}}\\n' $TEST_EXIT \
                 instance_id: {
                     "resolved": False,
                     "patch_exists": True,
-                    "patch_successfully_applied": True,
+                    "patch_successfully_applied": patch_successfully_applied,
                     "error": f"Unknown log parser: {log_parser_name}",
                 }
             }
@@ -1204,7 +1234,7 @@ printf '{{"_test_completed": true, "exit_code": %d}}\\n' $TEST_EXIT \
             instance_id: {
                 "resolved": resolved,
                 "patch_exists": True,
-                "patch_successfully_applied": True,
+                "patch_successfully_applied": patch_successfully_applied,
                 "from_fail_to_pass": from_fail_to_pass,
                 "failed_from_pass_to_pass": failed_from_pass_to_pass,
                 "passed_match": passed == expected_passed,
@@ -1982,6 +2012,11 @@ class RunOpenHandsAgent(BaseModel):
             metrics.openhands_run_time += time.time()
             metrics.patch_exists = False
             metrics.final_eval_apptainer_spinup_time = None
+            # [CUSTOM-SWE-SPINUP-METRIC-RESET 2026-11-30] Without this, generation_apptainer_
+            # spinup_time stays at its initial -time.time() sentinel (~-1.8e9), and a single
+            # such value mixed into a Histogram metric crashes numpy's bin-edge computation,
+            # killing the whole prompt-group worker. Same fix as final_eval's reset below.
+            metrics.generation_apptainer_spinup_time = None
             # Detect wall-clock agent timeout: openhands_run_time (elapsed since start)
             # reached or exceeded the configured swebench_agent_timeout.
             metrics.agent_timed_out = (
@@ -2660,6 +2695,57 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
             mount_args.append(f"--mount type=bind,src={params.swesmith_setup_dir},dst=/swesmith_setup")
             mount_args.append(f"--mount type=bind,src={params.swesmith_setup_dir},dst={params.swesmith_setup_dir}")
 
+        # [CUSTOM-SWESMITH-MAVEN-SETTINGS-PROXY 2026-12-01] Maven's own artifact-resolution
+        # transport does NOT read `-Dhttp.proxyHost`/`-Dhttps.proxyHost` (unlike Gradle, which
+        # does) -- it only reads `<proxies>` from `${user.home}/.m2/settings.xml`. Since
+        # CUSTOM-SWESMITH-HOME-NOT-ROOT (below) mounts $HOME at /home/agent (an empty
+        # per-rollout scratch dir, not /root) so /root's baked-in caches stay visible, Maven
+        # never finds a settings.xml at all and falls back to a direct (network-unreachable)
+        # connection -- confirmed directly: a real job's apache/dubbo Maven test run showed
+        # zero mentions of "proxy" anywhere in its output despite MAVEN_OPTS carrying the
+        # correct -Dhttp.proxyHost flags, and every PASS_TO_PASS test failing as a result
+        # (externally identical to the original "no tests ever run" symptom, but Gradle-based
+        # SWE-smith-java repos are unaffected since GRADLE_USER_HOME is an absolute env-var
+        # override independent of $HOME). Write a settings.xml with the same squidward
+        # credentials already computed for MAVEN_OPTS below and bind-mount it at the path
+        # Maven actually reads, the same way every other per-rollout file here is mounted in.
+        if "SWE-smith" in data_point["dataset_name"]:
+            proxy_url_for_maven_settings = os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY")
+            if proxy_url_for_maven_settings:
+                parsed_proxy_for_settings = urlsplit(proxy_url_for_maven_settings)
+                if parsed_proxy_for_settings.hostname:
+                    no_proxy_val_for_settings = os.environ.get("NO_PROXY") or os.environ.get("no_proxy")
+                    non_proxy_hosts_for_settings = "|".join(
+                        h.strip()
+                        for h in (no_proxy_val_for_settings or "").split(",")
+                        if h.strip() and "/" not in h
+                    )
+                    proxy_entries = []
+                    for scheme in ("http", "https"):
+                        proxy_entries.append(f"""
+    <proxy>
+      <id>{scheme}-squidward</id>
+      <active>true</active>
+      <protocol>{scheme}</protocol>
+      <host>{escape(parsed_proxy_for_settings.hostname)}</host>
+      <port>{parsed_proxy_for_settings.port or 80}</port>
+      <username>{escape(parsed_proxy_for_settings.username or "")}</username>
+      <password>{escape(parsed_proxy_for_settings.password or "")}</password>
+      <nonProxyHosts>{escape(non_proxy_hosts_for_settings)}</nonProxyHosts>
+    </proxy>""")
+                    maven_settings_xml = (
+                        '<?xml version="1.0" encoding="UTF-8"?>\n'
+                        '<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0">\n'
+                        "  <proxies>"
+                        + "".join(proxy_entries)
+                        + "\n  </proxies>\n</settings>\n"
+                    )
+                    maven_settings_path = params.persistent_dir / f"maven_settings_{command.mode}.xml"
+                    maven_settings_path.write_text(maven_settings_xml)
+                    mount_args.append(
+                        f"--mount type=bind,src={maven_settings_path},dst=/home/agent/.m2/settings.xml,ro"
+                    )
+
         if command.mode == "eval" and "SWE-rebench" in data_point["dataset_name"]:
             rebench_setup_dir = params.swe_rebench_setup_dir
             mount_args.append(f"--mount type=bind,src={rebench_setup_dir},dst=/swe_rebench_setup,ro")
@@ -2752,17 +2838,22 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
             if proxy_val:
                 env_args += f"--env {proxy_var}={shlex.quote(proxy_val)} "
 
-        # [CUSTOM-SWESMITH-JVM-PROXY 2026-11-26] The env vars above do nothing for Maven/Gradle:
-        # confirmed directly (real image, real network) that Maven's own HTTP client ignores
-        # HTTP_PROXY/HTTPS_PROXY entirely and connects directly -- which works on this login node
-        # (open internet) but not on boost_usr_prod (air-gapped except through squidward). Maven
-        # and Gradle both read JVM system properties instead (http(s).proxyHost/Port/User/
-        # Password), settable via MAVEN_OPTS/GRADLE_OPTS/JAVA_TOOL_OPTIONS. PROXY_URL
-        # (nemo_rl/nemo_rl/utils/proxy.py) embeds basic-auth credentials in the URL itself
-        # (http://user:pass@host:port), which Java's proxy properties don't accept inline --
-        # split them out explicitly. Applied to every SWE-smith row (language isn't in
-        # dataset_name), harmless for non-JVM repos since these vars are simply never read.
+        # [CUSTOM-SWESMITH-JVM-CACHE 2026-11-30] Point Maven/Gradle at the dependency caches
+        # already baked into the SWE-smith images (/root/.m2, /root/.gradle), now that the
+        # per-rollout home no longer overwrites /root (see the -H argument below). Makes most
+        # JVM repos build fully offline; supersedes the SWESMITH_HOME_CACHE_DIR tarball-restore
+        # mechanism, which only ever restored into $HOME-at-/root.
         if "SWE-smith" in data_point["dataset_name"]:
+            env_args += "--env GRADLE_USER_HOME=/root/.gradle "
+            maven_opts_props = ["-Dmaven.repo.local=/root/.m2/repository"]
+            gradle_opts_props = []
+
+            # [CUSTOM-SWESMITH-JVM-PROXY 2026-11-26] Maven/Gradle ignore HTTP_PROXY/HTTPS_PROXY
+            # and need JVM system properties instead, via MAVEN_OPTS/GRADLE_OPTS -- NOT
+            # JAVA_TOOL_OPTIONS (removed 2026-11-30: every JVM invocation echoes it to stdout,
+            # leaking -Dhttp.proxyPassword into trajectory logs, a real credential leak).
+            # PROXY_URL embeds credentials inline in the URL, which Java's proxy properties
+            # don't accept -- split out explicitly below.
             proxy_url = os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY")
             if proxy_url:
                 parsed_proxy = urlsplit(proxy_url)
@@ -2777,11 +2868,23 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
                         if parsed_proxy.password:
                             proxy_props.append(f"-D{scheme}.proxyPassword={parsed_proxy.password}")
                     # nonProxyHosts is space-separated and needs its own JVM flag (a single
-                    # -Dhttp.nonProxyHosts applies to both http/https per the JDK docs).
+                    # -Dhttp.nonProxyHosts applies to both http/https per the JDK docs). Java's
+                    # nonProxyHosts only understands literal hostnames/domain suffixes (optionally
+                    # with a leading "*." wildcard) -- NOT CIDR notation, so entries like
+                    # "192.168.0.0/16" are dropped rather than passed through as a no-op value.
+                    # [CUSTOM-SWESMITH-JVM-PROXY-NOQUOTE 2026-11-30] Don't shlex.quote() this
+                    # value -- it's quoted once already below when embedded into `--env VAR=...`.
+                    # A second quoting left literal quote chars in MAVEN_OPTS/GRADLE_OPTS (which
+                    # don't do quote-removal), so nonProxyHosts never actually matched.
                     no_proxy_val = os.environ.get("NO_PROXY") or os.environ.get("no_proxy")
                     if no_proxy_val:
-                        non_proxy_hosts = "|".join(h.strip() for h in no_proxy_val.split(",") if h.strip())
-                        proxy_props.append(f"-Dhttp.nonProxyHosts={shlex.quote(non_proxy_hosts)}")
+                        non_proxy_hosts = "|".join(
+                            h.strip()
+                            for h in no_proxy_val.split(",")
+                            if h.strip() and "/" not in h
+                        )
+                        if non_proxy_hosts:
+                            proxy_props.append(f"-Dhttp.nonProxyHosts={non_proxy_hosts}")
                     # [CUSTOM-SWESMITH-JVM-PROXY-TUNNEL-AUTH 2026-11-27] Without this, every one
                     # of the properties above is silently useless for HTTPS targets specifically
                     # (which is all of them -- Maven Central/repo.maven.apache.org is HTTPS-only):
@@ -2795,9 +2898,12 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
                     # work through HTTPS at all; confirmed fixed with a real build (apache/dubbo,
                     # dubbo-common, ConfigUtilsTest) against this exact proxy.
                     proxy_props.append("-Djdk.http.auth.tunneling.disabledSchemes=")
-                    jvm_proxy_opts = " ".join(proxy_props)
-                    for jvm_opts_var in ("MAVEN_OPTS", "GRADLE_OPTS", "JAVA_TOOL_OPTIONS"):
-                        env_args += f"--env {jvm_opts_var}={shlex.quote(jvm_proxy_opts)} "
+                    maven_opts_props.extend(proxy_props)
+                    gradle_opts_props.extend(proxy_props)
+
+            env_args += f"--env MAVEN_OPTS={shlex.quote(' '.join(maven_opts_props))} "
+            if gradle_opts_props:
+                env_args += f"--env GRADLE_OPTS={shlex.quote(' '.join(gradle_opts_props))} "
 
         # Launch Apptainer container and execute the script file
         #
@@ -2821,47 +2927,17 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
         # is used rather than /tmp because the latter is RAM-backed (tmpfs) and shared by every
         # concurrent rollout on the node. Nothing reclaims this directory automatically, so it is
         # removed explicitly in the background after each rollout (see below).
-        # [CUSTOM-SWESMITH-HOME-CACHE 2026-11-27] SWE-smith's JVM repos (Maven/Gradle) resolve
-        # their full dependency set from scratch on every single rollout, because the per-rollout
-        # $HOME created above is always empty -- there is no ~/.m2 or ~/.gradle to reuse. Once the
-        # JVM proxy fix above made that resolution actually reach the network at all (see
-        # CUSTOM-SWESMITH-JVM-PROXY), doing it fresh every rollout is still needlessly slow and
-        # still fully network-dependent. SWESMITH_HOME_CACHE_DIR (see .env.example) is a plain
-        # directory containing a pre-warmed $HOME (built once, offline from training's perspective,
-        # by setup_scripts/extract_swesmith_home_cache.py from presync.sbatch).
-        #
-        # [CUSTOM-SWESMITH-HOME-CACHE-TAR 2026-11-27] Restore via a single tarball
-        # (`{cache_dir}.tar`), not `cp -a`/`shutil.copytree` on the exploded directory tree.
-        # Measured directly on this cluster: restoring ~100MB/~180 files with `cp -a` over the
-        # VM sidecar's virtio-9p share took 97-138s -- the bottleneck is per-file open/read
-        # round-trip overhead (confirmed: a raw bulk-bytes benchmark over the same mount hit
-        # ~884 MB/s, so bandwidth was never the problem), not data volume. A tarball turns ~180
-        # separate 9p round trips into one sequential read of a single file, which `tar -xf`
-        # then extracts entirely on local (guest) disk -- no further 9p traffic involved.
-        # extract_swesmith_home_cache.py produces and atomically promotes this tar alongside the
-        # exploded directory. Fail-open: if the tar doesn't exist (not yet built, wrong path,
-        # non-JVM cluster setup), skip silently and fall back to the original from-scratch
-        # behavior -- this must never be a hard dependency for SWE-smith to run at all.
-        swesmith_home_cache_dir = os.environ.get("SWESMITH_HOME_CACHE_DIR")
-        swesmith_home_cache_tar = f"{swesmith_home_cache_dir}.tar" if swesmith_home_cache_dir else None
-        restore_swesmith_home_cache = bool(
-            swesmith_home_cache_tar
-            and "SWE-smith" in data_point["dataset_name"]
-            and Path(swesmith_home_cache_tar).is_file()
-        )
+        # [CUSTOM-SWESMITH-HOME-NOT-ROOT 2026-11-30] The per-rollout home was mounted via
+        # `-H {dir}` with no explicit destination, defaulting to /root -- overwriting the
+        # image's baked-in Maven/Gradle caches with an empty dir every rollout. Mount it at
+        # /home/agent instead for SWE-smith so /root (and its caches) stays visible.
+        is_swesmith = "SWE-smith" in data_point["dataset_name"]
 
         uses_vm_sidecar = _uses_vm_sidecar(data_point["dataset_name"])
         if uses_vm_sidecar:
             guest_scratch_dir = f"/var/tmp/swe_agents_scratch/{params.persistent_dir.name}_{command.mode}"
             guest_home_dir = f"{guest_scratch_dir}_home"
-            # The guest's $HOME is created inside the VM sidecar by this very shell command (it
-            # is not host-visible, unlike home_scratch_dir below), so the restore has to be a
-            # shell step too -- `tar -xf` runs inside the same `run_in_vm` SSH session, right
-            # after `mkdir -p` creates the destination and before apptainer starts. `|| true`:
-            # never fail the rollout over a cache-restore problem (fail-open, see above).
-            restore_cmd = ""
-            if restore_swesmith_home_cache:
-                restore_cmd = f"tar -xf {shlex.quote(swesmith_home_cache_tar)} -C {guest_home_dir} || true && "
+            guest_home_spec = f"{guest_home_dir}:/home/agent" if is_swesmith else guest_home_dir
             # Capture apptainer's real exit code into `_rc` before backgrounding the cleanup
             # `rm -rf`: backgrounding as the script's last statement would otherwise reset `$?`
             # to the backgrounding operator's own (always-0) status.
@@ -2871,9 +2947,8 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
             # mount to be visible inside the container.
             apptainer_cmd = (
                 f"mkdir -p {guest_scratch_dir} {guest_home_dir} && "
-                f"{restore_cmd}"
                 f"{params.apptainer_binary} exec --contain --writable-tmpfs --cleanenv --pid "
-                f"--no-mount tmp,bind-paths -H {guest_home_dir} --env TMPDIR={guest_scratch_dir} "
+                f"--no-mount tmp,bind-paths -H {guest_home_spec} --env TMPDIR={guest_scratch_dir} "
                 f"--mount type=bind,src={guest_scratch_dir},dst={guest_scratch_dir} "
                 f"{env_args}"
                 f"{mount_str} "
@@ -2887,20 +2962,10 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
             tmp_scratch_dir.mkdir(parents=True, exist_ok=True)
             home_scratch_dir = params.persistent_dir / "home_scratch"
             home_scratch_dir.mkdir(parents=True, exist_ok=True)
-            # Host-direct path: home_scratch_dir is a real host directory created directly above.
-            # Still extract the same tarball (not `shutil.copytree` on the exploded directory)
-            # for consistency with the VM-sidecar branch and to avoid the same many-small-files
-            # overhead on any host filesystem with comparable per-file-op latency (e.g. Lustre
-            # under concurrent load) -- same fail-open behavior (log-and-continue) as before.
-            if restore_swesmith_home_cache:
-                try:
-                    with tarfile.open(swesmith_home_cache_tar) as tf:
-                        tf.extractall(home_scratch_dir)
-                except (OSError, tarfile.TarError) as e:
-                    print(f"WARNING: failed to restore SWE-smith $HOME cache from {swesmith_home_cache_tar}: {e}")
+            home_spec = f"{home_scratch_dir}:/home/agent" if is_swesmith else home_scratch_dir
             apptainer_cmd = (
                 f"{params.apptainer_binary} exec --contain --writable-tmpfs --cleanenv --pid "
-                f"--no-mount tmp,bind-paths -H {home_scratch_dir} "
+                f"--no-mount tmp,bind-paths -H {home_spec} "
                 f"--mount type=bind,src={tmp_scratch_dir},dst=/tmp_scratch --env TMPDIR=/tmp_scratch "
                 f"{env_args}"
                 f"{mount_str} "
@@ -3060,6 +3125,12 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
         try:
             return await self._inner_responses(params, dataset_processor)
         except Exception as e:
+            # [CUSTOM-SWE-TRACEBACK-DIR-RACE 2026-12-01] persistent_dir can be gone or not-yet-
+            # visible by the time an exception from _inner_responses's Ray remote task comes
+            # back (observed directly: FileNotFoundError writing traceback.err here, masking
+            # whatever the real exception `e` was). mkdir first so a real failure is always
+            # actually captured instead of being replaced by this handler's own crash.
+            params.persistent_dir.mkdir(parents=True, exist_ok=True)
             traceback_file = params.persistent_dir / "traceback.err"
             with traceback_file.open("w") as f:
                 f.write(format_exc())

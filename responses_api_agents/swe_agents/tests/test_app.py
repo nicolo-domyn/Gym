@@ -14,6 +14,7 @@
 # limitations under the License.
 import asyncio
 import json
+import re
 import shutil
 import tempfile
 import time
@@ -115,6 +116,7 @@ def _make_instance_config(tmpdir: str, **overrides) -> SWEBenchWrapperInstanceCo
         swebench_multilingual_setup_dir=Path(tmpdir) / "swebench_multilingual",
         r2e_gym_setup_dir=Path(tmpdir) / "r2e",
         swe_rebench_setup_dir=Path(tmpdir) / "rebench",
+        swesmith_setup_dir=Path(tmpdir) / "swesmith",
         run_session_id="test_session",
         base_results_dir=Path(tmpdir) / "results",
         metrics_fpath=persistent_dir / "metrics.json",
@@ -753,6 +755,63 @@ class TestSWERebenchDatasetProcessor:
             assert (eval_meta_dir / "fail_to_pass.json").exists()
             assert (eval_meta_dir / "pass_to_pass.json").exists()
 
+    def test_get_run_command_activates_conda_v1(self) -> None:
+        """[CUSTOM-SWEREBENCH-EVAL-CONDA-ACTIVATE] The eval script must activate `testbed` for
+        V1 -- previously didn't, leaving `pytest` unresolved."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            instance_dict = {
+                "install_config": {"test_cmd": ["pytest tests/"], "install": ["pip install -e ."]},
+                "repo": "owner/repo_name",
+                "test_patch": "",
+                "FAIL_TO_PASS": [],
+                "PASS_TO_PASS": [],
+            }
+            config = _make_instance_config(
+                tmpdir,
+                problem_info={
+                    "problem_statement": "Fix",
+                    "instance_id": "owner__repo-123",
+                    "base_commit": "abc",
+                    "dataset_name": "SWE-rebench",
+                    "split": "test",
+                    "instance_dict": json.dumps(instance_dict),
+                    "container_formatter": ["/containers/{instance_id}.sif"],
+                },
+            )
+            processor = SWERebenchDatasetProcessor(config=config)
+            result = processor.get_run_command()
+            assert "conda activate testbed" in result.command
+            assert "swebench_matterhorn" not in result.command
+            # Must run before the install/test commands, and fail open (guarded + `|| true`).
+            assert result.command.index("conda activate testbed") < result.command.index("pip install -e .")
+            assert "if [ -d /opt/conda/envs/testbed ]" in result.command
+
+    def test_get_run_command_activates_conda_v2(self) -> None:
+        """V2 instances activate `swebench_matterhorn` instead of `testbed`."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            instance_dict = {
+                "install_config": {"test_cmd": ["pytest tests/"], "install": ["pip install -e ."]},
+                "repo": "owner/repo_name",
+                "test_patch": "",
+                "FAIL_TO_PASS": [],
+                "PASS_TO_PASS": [],
+            }
+            config = _make_instance_config(
+                tmpdir,
+                problem_info={
+                    "problem_statement": "Fix",
+                    "instance_id": "owner__repo-123",
+                    "base_commit": "abc",
+                    "dataset_name": "SWE-rebench-V2",
+                    "split": "test",
+                    "instance_dict": json.dumps(instance_dict),
+                    "container_formatter": ["/containers/{instance_id}.sif"],
+                },
+            )
+            processor = SWERebenchDatasetProcessor(config=config)
+            result = processor.get_run_command()
+            assert "conda activate swebench_matterhorn" in result.command
+
     def test_get_run_command_string_test_cmd(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             instance_dict = {
@@ -801,6 +860,115 @@ class TestSWERebenchDatasetProcessor:
             result = json.loads(report_file.read_text())
             assert result["owner__repo-1"]["resolved"] is False
             assert "No test output" in result["owner__repo-1"]["error"]
+
+    def test_get_run_command_reads_patch_from_output_for_eval_jsonl(self) -> None:
+        """[CUSTOM-SWEREBENCH-PATCH-FROM-JSONL] Must read the model patch from
+        output_for_eval_mounted_path, not the broken /root/patch.diff bind mount, and record
+        the real git-apply exit code."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            instance_dict = {
+                "install_config": {"test_cmd": ["pytest tests/"], "install": ["pip install -e ."]},
+                "repo": "owner/repo_name",
+                "test_patch": "",
+                "FAIL_TO_PASS": [],
+                "PASS_TO_PASS": [],
+            }
+            config = _make_instance_config(
+                tmpdir,
+                problem_info={
+                    "problem_statement": "Fix",
+                    "instance_id": "owner__repo-123",
+                    "base_commit": "abc",
+                    "dataset_name": "SWE-rebench",
+                    "split": "test",
+                    "instance_dict": json.dumps(instance_dict),
+                    "container_formatter": ["/containers/{instance_id}.sif"],
+                },
+            )
+            processor = SWERebenchDatasetProcessor(config=config)
+            result = processor.get_run_command()
+            assert "git apply --reject --recount --ignore-space-change --whitespace=nowarn /root/patch.diff" not in (
+                result.command
+            )
+            assert "/tmp/model_patch.diff" in result.command
+            assert str(config.output_for_eval_mounted_path) in result.command
+            assert "model_patch" in result.command
+            assert "PATCH_APPLY_RC" in result.command
+            assert "patch_apply_rc" in result.command
+
+    def test_postprocess_patch_apply_rc_zero_is_applied(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            instance_dict = {"install_config": {"log_parser": "pytest_parser"}}
+            config = _make_instance_config(
+                tmpdir,
+                problem_info={
+                    "problem_statement": "Fix",
+                    "instance_id": "owner__repo-1",
+                    "base_commit": "abc",
+                    "dataset_name": "SWE-rebench",
+                    "split": "test",
+                    "instance_dict": json.dumps(instance_dict),
+                    "container_formatter": ["/containers/{instance_id}.sif"],
+                },
+            )
+            processor = SWERebenchDatasetProcessor(config=config)
+            report_file = Path(tmpdir) / "report.json"
+            report_file.write_text("{}")
+            (Path(tmpdir) / "patch_apply_rc").write_text("0\n")
+            # test_output.log still does not exist -- only checking patch_successfully_applied
+            processor.postprocess_after_run(report_file)
+            result = json.loads(report_file.read_text())
+            assert result["owner__repo-1"]["patch_successfully_applied"] is True
+
+    def test_postprocess_patch_apply_rc_nonzero_is_not_applied(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            instance_dict = {"install_config": {"log_parser": "pytest_parser"}}
+            config = _make_instance_config(
+                tmpdir,
+                problem_info={
+                    "problem_statement": "Fix",
+                    "instance_id": "owner__repo-1",
+                    "base_commit": "abc",
+                    "dataset_name": "SWE-rebench",
+                    "split": "test",
+                    "instance_dict": json.dumps(instance_dict),
+                    "container_formatter": ["/containers/{instance_id}.sif"],
+                },
+            )
+            processor = SWERebenchDatasetProcessor(config=config)
+            report_file = Path(tmpdir) / "report.json"
+            report_file.write_text("{}")
+            (Path(tmpdir) / "patch_apply_rc").write_text("1\n")
+            processor.postprocess_after_run(report_file)
+            result = json.loads(report_file.read_text())
+            assert result["owner__repo-1"]["patch_successfully_applied"] is False
+
+    def test_postprocess_missing_patch_apply_rc_is_not_applied(self) -> None:
+        """A missing patch_apply_rc file (e.g. the container crashed before reaching that
+        point) must be treated as a failed apply, not a silent success -- the old hardcoded
+        `True` default this replaces.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            instance_dict = {"install_config": {"log_parser": "pytest_parser"}}
+            config = _make_instance_config(
+                tmpdir,
+                problem_info={
+                    "problem_statement": "Fix",
+                    "instance_id": "owner__repo-1",
+                    "base_commit": "abc",
+                    "dataset_name": "SWE-rebench",
+                    "split": "test",
+                    "instance_dict": json.dumps(instance_dict),
+                    "container_formatter": ["/containers/{instance_id}.sif"],
+                },
+            )
+            processor = SWERebenchDatasetProcessor(config=config)
+            report_file = Path(tmpdir) / "report.json"
+            report_file.write_text("{}")
+            # patch_apply_rc not written at all
+            processor.postprocess_after_run(report_file)
+            result = json.loads(report_file.read_text())
+            assert result["owner__repo-1"]["patch_successfully_applied"] is False
 
 
 ########################################
@@ -1636,6 +1804,157 @@ class TestSWEBenchWrapperBuildApptainerCommand:
             result = wrapper._build_apptainer_command(params, cmd_args)
             assert "user_prompt.j2" in result
             assert "system_prompt.j2" in result
+
+    def _create_wrapper_no_real_setup(self, monkeypatch):
+        """Like module-level `_create_wrapper`, but also short-circuits the real
+        `*DatasetHarnessProcessor.setup()` subprocess/filesystem calls that
+        `SWEBenchWrapper.model_post_init` runs unconditionally for every dataset type (OpenHands,
+        SWE-bench, SWE-bench-Multilingual, R2E-Gym, SWE-rebench, SWE-smith) -- `_create_wrapper`
+        only mocks `_run_setup_command`, not the real-import-check `subprocess_run` calls each
+        `setup()` makes around it, so it still touches real paths/processes in an environment with
+        no pre-built setup dirs (as opposed to this cluster's shared, persistent ones)."""
+        for processor_cls in (
+            OpenHandsHarnessProcessor,
+            SweBenchDatasetProcessor,
+            SweBenchMultilingualDatasetProcessor,
+            R2EGymDatasetProcessor,
+            SWERebenchDatasetProcessor,
+            swe_app.SWESmithDatasetProcessor,
+        ):
+            monkeypatch.setattr(processor_cls, "setup", MagicMock(return_value=Path("/dummy_setup")))
+        return _create_wrapper(monkeypatch)
+
+    def _make_swesmith_params(self, tmpdir: str, **overrides):
+        return _make_instance_config(
+            tmpdir,
+            swesmith_setup_dir=Path(tmpdir) / "swesmith",
+            problem_info={
+                "problem_statement": "Fix",
+                "instance_id": "apache__dubbo-1",
+                "base_commit": "abc",
+                "dataset_name": "SWE-smith",
+                "split": "test",
+                "instance_dict": "{}",
+                "container_formatter": ["/containers/{instance_id}.sif"],
+            },
+            **overrides,
+        )
+
+    def _setup_swesmith_dirs(self, params) -> None:
+        params.persistent_dir.mkdir(parents=True, exist_ok=True)
+        oh_dir = Path(params.openhands_setup_dir) / "OpenHands"
+        for subdir in [".eval_sessions", "logs", "evaluation/oh"]:
+            (oh_dir / subdir).mkdir(parents=True, exist_ok=True)
+        (Path(params.openhands_setup_dir) / "miniforge3").mkdir(parents=True, exist_ok=True)
+
+    def test_swesmith_home_mounted_outside_root(self, monkeypatch) -> None:
+        """Per-rollout $HOME must not overwrite /root, so the image's own baked Maven/Gradle
+        caches under /root stay visible (CUSTOM-SWESMITH-HOME-NOT-ROOT)."""
+        wrapper = self._create_wrapper_no_real_setup(monkeypatch)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            params = self._make_swesmith_params(tmpdir)
+            self._setup_swesmith_dirs(params)
+            cmd_args = ExecuteContainerCommandArgs(
+                command="echo hello", expected_file_pattern="/tmp/*.json", mode="agent", timeout=300
+            )
+            result = wrapper._build_apptainer_command(params, cmd_args)
+            match = re.search(r"-H (\S+)", result)
+            assert match is not None
+            assert match.group(1).endswith(":/home/agent")
+
+    def test_swesmith_jvm_cache_env_vars(self, monkeypatch) -> None:
+        """GRADLE_USER_HOME and maven.repo.local must point at the image-baked caches
+        under /root (CUSTOM-SWESMITH-JVM-CACHE)."""
+        wrapper = self._create_wrapper_no_real_setup(monkeypatch)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            params = self._make_swesmith_params(tmpdir)
+            self._setup_swesmith_dirs(params)
+            cmd_args = ExecuteContainerCommandArgs(
+                command="echo hello", expected_file_pattern="/tmp/*.json", mode="agent", timeout=300
+            )
+            result = wrapper._build_apptainer_command(params, cmd_args)
+            assert "--env GRADLE_USER_HOME=/root/.gradle" in result
+            assert "-Dmaven.repo.local=/root/.m2/repository" in result
+
+    def test_swesmith_jvm_proxy_no_double_quoting_and_no_cidr(self, monkeypatch) -> None:
+        """nonProxyHosts must not be shlex-quoted twice (the outer MAVEN_OPTS/GRADLE_OPTS
+        quoting already protects it), and CIDR entries (unsupported by Java) must be dropped
+        rather than passed through as a no-op value (CUSTOM-SWESMITH-JVM-PROXY-NOQUOTE)."""
+        wrapper = self._create_wrapper_no_real_setup(monkeypatch)
+        monkeypatch.setenv("HTTPS_PROXY", "http://user:pass@squidward:3128")
+        monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1,192.168.0.0/16")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            params = self._make_swesmith_params(tmpdir)
+            self._setup_swesmith_dirs(params)
+            cmd_args = ExecuteContainerCommandArgs(
+                command="echo hello", expected_file_pattern="/tmp/*.json", mode="agent", timeout=300
+            )
+            result = wrapper._build_apptainer_command(params, cmd_args)
+            # The literal (unescaped) property must be present once the outer shlex.quote()
+            # is stripped away by bash -- i.e. no nested quote characters survive around it.
+            assert "-Dhttp.nonProxyHosts=localhost|127.0.0.1" in result
+            # The CIDR entry must be dropped from the JVM property specifically (Java's
+            # nonProxyHosts doesn't support CIDR) -- a raw NO_PROXY passthrough for non-JVM
+            # tools (pip/npm) is a separate, pre-existing, unrelated mechanism and may still
+            # carry it, so check the JVM property value in isolation.
+            nonproxy_match = re.search(r"-Dhttp\.nonProxyHosts=(\S+)", result)
+            assert nonproxy_match is not None
+            assert "192.168.0.0/16" not in nonproxy_match.group(1)
+            assert "-Djdk.http.auth.tunneling.disabledSchemes=" in result
+
+    def test_swesmith_proxy_drops_java_tool_options(self, monkeypatch) -> None:
+        """JAVA_TOOL_OPTIONS must never be set for SWE-smith: every JVM invocation echoes it to
+        stdout, leaking the proxy password into trajectories/logs (CUSTOM-SWESMITH-JVM-PROXY)."""
+        wrapper = self._create_wrapper_no_real_setup(monkeypatch)
+        monkeypatch.setenv("HTTPS_PROXY", "http://user:secretpass@squidward:3128")
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            params = self._make_swesmith_params(tmpdir)
+            self._setup_swesmith_dirs(params)
+            cmd_args = ExecuteContainerCommandArgs(
+                command="echo hello", expected_file_pattern="/tmp/*.json", mode="agent", timeout=300
+            )
+            result = wrapper._build_apptainer_command(params, cmd_args)
+            assert "JAVA_TOOL_OPTIONS" not in result
+            assert "MAVEN_OPTS" in result
+            assert "GRADLE_OPTS" in result
+            assert "secretpass" in result  # sanity: the proxy password IS still routed, just not via JAVA_TOOL_OPTIONS
+
+    def test_swesmith_no_proxy_still_sets_maven_repo_local(self, monkeypatch) -> None:
+        """Even with no proxy configured, MAVEN_OPTS must still carry maven.repo.local so offline
+        Maven builds work without any network path at all."""
+        wrapper = self._create_wrapper_no_real_setup(monkeypatch)
+        monkeypatch.delenv("HTTPS_PROXY", raising=False)
+        monkeypatch.delenv("HTTP_PROXY", raising=False)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            params = self._make_swesmith_params(tmpdir)
+            self._setup_swesmith_dirs(params)
+            cmd_args = ExecuteContainerCommandArgs(
+                command="echo hello", expected_file_pattern="/tmp/*.json", mode="agent", timeout=300
+            )
+            result = wrapper._build_apptainer_command(params, cmd_args)
+            assert "-Dmaven.repo.local=/root/.m2/repository" in result
+            assert "GRADLE_OPTS" not in result  # no proxy props to carry, so no need to set it
+
+    def test_swesmith_home_cache_tarball_mechanism_removed(self, monkeypatch) -> None:
+        """The old SWESMITH_HOME_CACHE_DIR tarball-restore is superseded by the /root cache fix
+        and must no longer be invoked for SWE-smith."""
+        wrapper = self._create_wrapper_no_real_setup(monkeypatch)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_dir = Path(tmpdir) / "swesmith_home_cache"
+            cache_tar = Path(tmpdir) / "swesmith_home_cache.tar"
+            cache_tar.write_bytes(b"not a real tar, must never be opened")
+            monkeypatch.setenv("SWESMITH_HOME_CACHE_DIR", str(cache_dir))
+            params = self._make_swesmith_params(tmpdir)
+            self._setup_swesmith_dirs(params)
+            cmd_args = ExecuteContainerCommandArgs(
+                command="echo hello", expected_file_pattern="/tmp/*.json", mode="agent", timeout=300
+            )
+            # Must not raise (e.g. tarfile.ReadError from trying to open the bogus tar above),
+            # and must not reference the tarball restore mechanism at all.
+            result = wrapper._build_apptainer_command(params, cmd_args)
+            assert "swesmith_home_cache" not in result
+            assert not hasattr(swe_app, "tarfile")
 
 
 class TestSWEBenchWrapperGetOpenhandsTrajectory:
