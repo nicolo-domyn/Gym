@@ -18,14 +18,14 @@ import logging
 import re
 import time
 import uuid
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional
 
 import reasoning_gym
 from fastapi import FastAPI, Request
 from fastapi.responses import PlainTextResponse
 from nemo_skills.mcp.tool_manager import ToolManager
-from pydantic import Field
-from reasoning_gym.utils import extract_answer
+from pydantic import Field, model_validator
 
 from nemo_gym.base_resources_server import (
     BaseResourcesServerConfig,
@@ -37,6 +37,108 @@ from nemo_gym.sandbox_launcher import ensure_sandbox
 from nemo_gym.server_utils import SESSION_ID_KEY
 
 logger = logging.getLogger(__name__)
+
+# [CUSTOM-REASONING-GYM-SCORING 2026-11-27] Answer extraction and normalization helpers, see
+# ReasoningGymResourcesServer.verify() for how they combine.
+# <answer>...</answer> whose body contains no other "<answer>", so a literal mention of the tag
+# earlier in the text ("I'll wrap it in <answer> tags: <answer>3</answer>") can't swallow it.
+_ANSWER_TAG_RE = re.compile(r"<answer>((?:(?!<answer>).)*?)</answer>", re.DOTALL)
+# Plain decimal numeral without leading zeros, so "0101" (a bit string) never parses as 101.
+_PLAIN_DECIMAL_RE = re.compile(r"[+-]?(?:0|[1-9]\d*)(?:\.\d+)?")
+_APPROX_PREFIX_RE = re.compile(r"^(?:≈|~|\\approx)\s*")
+_EXACT_SCORE = 1.0 - 1e-9
+
+
+# [CUSTOM-REASONING-GYM-SCORING 2026-11-30] Replacements for library scorers that reward
+# answers the model did not earn (PR review):
+# - game_of_life_halting compares bool() of two strings, True for any non-empty answer, so
+#   "I have no idea." scored 1.0 whatever the correct answer;
+# - gsm_symbolic grades the first number in the text: "The 3 boxes hold 288" is graded on the 3,
+#   "288 ... wait, that's wrong" scores 1.0. Only a bare number is graded now.
+def _score_game_of_life_halting(answer: str, entry: Dict[str, Any]) -> float:
+    return 1.0 if answer.strip().lower() == str(entry["answer"]).strip().lower() else 0.0
+
+
+def _score_gsm_symbolic(answer: str, entry: Dict[str, Any]) -> float:
+    if not _PLAIN_DECIMAL_RE.fullmatch(answer.strip()):
+        return 0.0
+    return reasoning_gym.get_score_answer_fn("gsm_symbolic")(answer=answer.strip(), entry=entry)
+
+
+# The library scorers below pick the answer out of free text and ignore the rest, so a retracted
+# ("<grid> ... wait, that's wrong") or hedged ("<grid> or <other grid>") answer still scored 1.0.
+# They now get the library's score only when the answer is nothing but the expected format.
+_GRID_INT_LINE_RE = re.compile(r"[+-]?\d+(?:\s+[+-]?\d+)*")
+_GRID_BIT_LINE_RE = re.compile(r"[01](?:[\s,]*[01])*")  # kakurasu's parser keeps only the 0/1 characters
+_SOKOBAN_MOVES_RE = re.compile(r"[UDLR](?:\s*[UDLR])*")
+
+
+_CODE_FENCE_RE = re.compile(r"```[\w-]*")
+
+
+def _answer_lines(answer: str) -> str:
+    """The answer's non-empty lines, without the ``` lines of a code block (5 of 10 correct survo
+    grids in all-staged-v0 came in one). kakurasu's parser reads a fence or blank line as an
+    empty grid row, so a correct grid with either scored 0."""
+    lines = (line.strip() for line in answer.strip().splitlines())
+    return "\n".join(line for line in lines if line and not _CODE_FENCE_RE.fullmatch(line))
+
+
+def _only_lines(answer: str, line_re: re.Pattern) -> bool:
+    """True if every non-empty line matches line_re."""
+    lines = [line.strip() for line in answer.strip().splitlines() if line.strip()]
+    return bool(lines) and all(line_re.fullmatch(line) for line in lines)
+
+
+def _only_knights_knaves_assignments(answer: str, entry: Dict[str, Any]) -> bool:
+    """True if the answer is only "<name> is a <role>" statements, one for each of the puzzle's names.
+
+    Same tokenization as the library's KnightsKnavesDataset._normalize_answer, which skips
+    "is"/"a"/"an"/"and" and pairs each role with the word before it; here any other word in
+    between (a second name in a row, "or", "wait", ...) rejects the answer. The names must be the
+    puzzle's: otherwise "Amelia is a hero, nope a villain" reads "nope" as a name and gets partial
+    credit.
+    """
+    from reasoning_gym.logic.knights_knaves import VALID_ROLES, KnightsKnavesDataset
+
+    text = answer.lower()
+    for char in ".,;:()":
+        text = text.replace(char, " ")
+    names, current = [], None
+    for token in text.split():
+        if token in ("is", "a", "an", "and"):
+            continue
+        if token in VALID_ROLES:
+            if current is None:
+                return False
+            names.append(current)
+            current = None
+        elif current is not None:
+            return False
+        else:
+            current = token
+    puzzle_names = {name for name, _ in KnightsKnavesDataset._normalize_answer(entry["answer"])}
+    return current is None and len(names) == len(set(names)) and set(names) == puzzle_names
+
+
+def _score_if_only(task_name: str, is_only_answer) -> Any:
+    def score(answer: str, entry: Dict[str, Any]) -> float:
+        answer = _answer_lines(answer)
+        if not is_only_answer(answer, entry):
+            return 0.0
+        return reasoning_gym.get_score_answer_fn(task_name)(answer=answer, entry=entry)
+
+    return score
+
+
+_SCORER_OVERRIDES = {
+    "game_of_life_halting": _score_game_of_life_halting,
+    "gsm_symbolic": _score_gsm_symbolic,
+    "knights_knaves": _score_if_only("knights_knaves", _only_knights_knaves_assignments),
+    "survo": _score_if_only("survo", lambda a, e: _only_lines(a, _GRID_INT_LINE_RE)),
+    "kakurasu": _score_if_only("kakurasu", lambda a, e: _only_lines(a, _GRID_BIT_LINE_RE)),
+    "sokoban": _score_if_only("sokoban", lambda a, e: _only_lines(a, _SOKOBAN_MOVES_RE)),
+}
 
 
 class ReasoningGymResourcesServerConfig(BaseResourcesServerConfig):
@@ -76,12 +178,29 @@ class ReasoningGymResourcesServerConfig(BaseResourcesServerConfig):
     # (3) With the upstream no longer single-threaded, proxy_max_concurrency=16 is safe.
     sandbox_proxy_port: Optional[int] = 6001
     sandbox_proxy_max_concurrency: int = 16
+    # [CUSTOM-REASONING-GYM-TIMEOUT 2026-11-27] How long the proxy waits for the sandbox (and for
+    # a free slot). Must exceed every tool's exec_timeout_s: at or below it the proxy cuts off a
+    # still-running execution and, since ReadTimeout is in its retry list, re-runs it from scratch.
+    sandbox_proxy_request_timeout_s: float = 150.0
 
     # Verbose logging for tool execution timing (disabled by default)
     verbose_tool_logging: bool = False
 
     # When True, skip replaying session history after sandbox worker restarts.
     disable_session_restore: bool = False
+
+    @model_validator(mode="after")
+    def _check_proxy_timeout(self) -> "ReasoningGymResourcesServerConfig":
+        if not (self.sandbox_sif_path and self.sandbox_proxy_port):
+            return self
+        for tool_name, overrides in self.nemo_skills_tool_overrides.items():
+            exec_timeout_s = overrides.get("exec_timeout_s")
+            if exec_timeout_s is not None and exec_timeout_s >= self.sandbox_proxy_request_timeout_s:
+                raise ValueError(
+                    f"{tool_name}.exec_timeout_s={exec_timeout_s} must be below "
+                    f"sandbox_proxy_request_timeout_s={self.sandbox_proxy_request_timeout_s}"
+                )
+        return self
 
 
 class ReasoningGymVerifyRequest(BaseVerifyRequest):
@@ -126,6 +245,7 @@ class ReasoningGymResourcesServer(SimpleResourcesServer):
                     network="none",
                     proxy_port=self.config.sandbox_proxy_port,
                     proxy_max_concurrency=self.config.sandbox_proxy_max_concurrency,
+                    proxy_request_timeout_s=self.config.sandbox_proxy_request_timeout_s,
                 )
                 # [CUSTOM-REASONING-GYM-SANDBOX-PROXY 2026-10-23] see sandbox_proxy_port's own
                 # comment above -- this server's own tool calls (_initialize_nemo_skills_tools
@@ -328,8 +448,6 @@ class ReasoningGymResourcesServer(SimpleResourcesServer):
                 f"internal_timeouts={metrics['tool_timeout_count']}, request_timeouts={metrics['tool_request_timeout_count']}"
             )
 
-        model_answer = self._extract_answer_from_response(body.response)
-
         task_name = body.metadata.get("source_dataset")
 
         if not task_name:
@@ -340,53 +458,93 @@ class ReasoningGymResourcesServer(SimpleResourcesServer):
             "answer": body.answer,
             "metadata": body.metadata,
         }
-        try:
-            score_fn = reasoning_gym.get_score_answer_fn(task_name)
-            score = float(score_fn(answer=model_answer, entry=entry))
-        except Exception as e:
-            print(f"Error scoring answer for task {task_name}: {e}")
-            score = 0.0
+
+        # [CUSTOM-REASONING-GYM-SCORING 2026-11-27] Previously all assistant messages were
+        # concatenated and, with no <answer> tag (31% of audited rollouts), the whole text was
+        # graded: the default scorer's substring credit plus the 0.01-0.05 floor many scorers give
+        # to any answer rewarded format, not solving. Now only the <answer> tag of the final
+        # message is graded; without one, or with more than one, the reward is 0 (no fallback to
+        # the whole message or a \boxed{}: the system prompt says format instructions in the
+        # question apply inside the tags).
+        # [CUSTOM-REASONING-GYM-SCORING 2026-11-30] The reward is binary: 1 for a fully correct
+        # answer, else 0 (`score` keeps the scorer's value). Partial credit was reachable only with
+        # a tag, and much of it is noise: the default scorer's substring credit (oracle "42":
+        # "<answer>42 or 43</answer>" scored 0.25) and the 0.01-0.05 floor for any answer.
+        final_text = self._final_message_text(body.response)
+        model_answer = self._extract_tagged_answer(final_text)
+        score = 0.0
+        if model_answer is not None:
+            model_answer = self._normalize_answer(model_answer, body.answer)
+            score = self._score(task_name, model_answer, entry)
+
+        reward = 1.0 if score >= _EXACT_SCORE else 0.0
 
         return ReasoningGymVerifyResponse(
             **body.model_dump(),
-            reward=score,
+            reward=reward,
             task_name=task_name,
             score=score,
             extracted_answer=model_answer,
             **metrics,
         )
 
-    def _extract_answer_from_response(self, response) -> str:
-        assistant_responses = []
-        for output_item in response.output:
+    @staticmethod
+    def _score(task_name: str, answer: str, entry: Dict[str, Any]) -> float:
+        try:
+            score_fn = _SCORER_OVERRIDES.get(task_name) or reasoning_gym.get_score_answer_fn(task_name)
+            return float(score_fn(answer=answer, entry=entry))
+        except Exception as e:
+            logger.warning(f"Error scoring answer for task {task_name}: {e}")
+            return 0.0
+
+    @staticmethod
+    def _final_message_text(response) -> Optional[str]:
+        """Text of the assistant message that ends the rollout.
+
+        None when the rollout ended on a tool call or tool output (step cap, truncation): an
+        answer written before further tool use is not the model's final answer.
+        """
+        for output_item in reversed(response.output):
+            if output_item.type in ("function_call", "function_call_output"):
+                return None
             if output_item.type != "message":
                 continue
-
             if isinstance(output_item.content, str):
-                assistant_responses.append(output_item.content)
-            else:
-                for content_item in output_item.content:
-                    if content_item.type != "output_text":
-                        continue
-                    assistant_responses.append(content_item.text)
+                return output_item.content
+            return "".join(c.text for c in output_item.content if c.type == "output_text")
+        return None
 
-        full_text = "".join(assistant_responses)
+    @staticmethod
+    def _extract_tagged_answer(text: Optional[str]) -> Optional[str]:
+        if not text:
+            return None
+        # [CUSTOM-REASONING-GYM-SCORING 2026-12-01] Exactly one tag: several answers ("Draft
+        # <answer>1</answer> ... final <answer>2</answer>") are not graded, so the policy can't
+        # list attempts and get the last one graded (7 of 2285 tagged audited rollouts had more).
+        matches = _ANSWER_TAG_RE.findall(text)
+        return matches[0].strip() if len(matches) == 1 else None
 
-        # Try <answer> tags first (reasoning gym default)
-        extracted = extract_answer(full_text, tag_name="answer")
-        if extracted is not None:
-            return extracted
+    @staticmethod
+    def _normalize_answer(answer: str, oracle: Optional[str]) -> str:
+        """Fix formatting differences the reasoning_gym scorers grade as wrong.
 
-        # Try \boxed{} if <answer> tags fail
-        # this could be a slight instruction following issue, if model is prompted to use <answer> but uses boxed instead
-        # found for deepseek-distill-qwen-1.5b it fails to use <answer> tags in favor of boxed, hence this fallback
-        # may advise commenting this out for large models who follow instructions to use <answer> well
-        boxed_match = re.search(r"\\boxed\{([^}]+)\}", full_text)
-        if boxed_match:
-            return boxed_match.group(1).strip()
-
-        # return full text if <answer> or \boxed{} fail
-        return full_text.strip() if full_text.strip() else ""
+        - a leading "≈"/"~"/"\\approx" (coin_flip's Fraction() parse rejects it -> 0);
+        - a decimal numeral exactly equal to a decimal oracle ("83.0" vs "83": simple_geometry's
+          default substring scorer gives 0.5) is replaced by the oracle string.
+        """
+        if not isinstance(oracle, str):
+            return answer
+        oracle = oracle.strip()
+        stripped = _APPROX_PREFIX_RE.sub("", answer)
+        if stripped != answer and not _APPROX_PREFIX_RE.match(oracle):
+            answer = stripped
+        if _PLAIN_DECIMAL_RE.fullmatch(answer) and _PLAIN_DECIMAL_RE.fullmatch(oracle):
+            try:
+                if Decimal(answer) == Decimal(oracle):
+                    return oracle
+            except InvalidOperation:
+                pass
+        return answer
 
     async def shutdown(self):
         """Cleanup resources on server shutdown."""

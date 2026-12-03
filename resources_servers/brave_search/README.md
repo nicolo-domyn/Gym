@@ -31,13 +31,28 @@ with Qwen3-32B so samples are not easily answerable without external search assi
 ### Environment Tools
 - **search**: Calls the Brave MCP server's `brave_web_search` tool and returns up to
   `max_results` (default 10) results.
-- **browse**: Identical to `google_search`'s `browse()` -- fetches a URL and extracts cleaned
-  text via `trafilatura`. Brave's MCP server has no page-fetch tool of its own, and
-  page-cleaning is orthogonal to which search backend produced the URL.
+- **browse**: Fetches a URL (with `browse_user_agent`, retried once with
+  `browse_fallback_user_agent` on a `browse_fallback_statuses` answer; through the proxy when
+  enabled) and extracts its text: `trafilatura` for HTML, `pypdf` for PDFs (first
+  `browse_max_pdf_pages` pages), plain-text responses as they are. Extraction runs in a pool of
+  `browse_extract_workers` processes, with a `browse_extract_timeout_sec` limit; after a timeout
+  the pool is replaced and its workers are killed once no request waits on them. Non-2xx answers
+  come back as `Error: HTTP <status>`. URLs whose host is not a public internet address
+  (localhost, private and link-local ranges), including redirect targets, are refused. With a
+  forward proxy in the environment (`http_proxy` and `https_proxy`), the proxy must refuse such
+  destinations itself (squidward's `DENY_NON_PUBLIC_DST=true`: a `403` with `X-Squid-Error:
+  ERR_ACCESS_DENIED` for `http://127.0.0.1/`). The server checks this at startup and does not start
+  if the proxy answers without refusing, is set for only one of the two schemes, or stays
+  unreachable after `browse_proxy_probe_attempts` attempts `browse_proxy_probe_retry_sec` apart.
+  Every request then goes through the proxy, `NO_PROXY` included, and hostnames are left to it,
+  which also covers DNS rebinding and does not depend on DNS on the node. Without a proxy, hosts
+  are resolved and checked locally, which does not cover DNS rebinding. Brave's MCP server has no
+  page-fetch tool of its own.
 
 ### Verifier
-Same as `google_search`: extracts the boxed MCQ option (`\boxed{X}`) from the last assistant
-message and checks it against `expected_answer`.
+Extracts the MCQ option from the last balanced `\boxed{...}` of the last assistant message,
+strips LaTeX wrappers (`\text{C}`, `{\rm C}`, extra braces), and checks it against
+`expected_answer`.
 
 ## Requirements
 

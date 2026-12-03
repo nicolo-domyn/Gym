@@ -15,22 +15,28 @@ docs/infrastructure/engineering-notes/aiohttp-vs-httpx.md. google_search's use o
 `requests` for the same reason is a precedent for this kind of low-volume exception.
 """
 
+import asyncio
 import importlib.util
+import io
+import ipaddress
 import logging
+import multiprocessing
 import os
-import re
 import subprocess
 import time
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import httpx
+import pypdf
 import trafilatura
 from fastapi import FastAPI
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from nemo_gym.base_resources_server import (
     BaseResourcesServerConfig,
@@ -50,6 +56,8 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+# pypdf logs a warning per malformed object, which floods the server log on real-world PDFs.
+logging.getLogger("pypdf").setLevel(logging.ERROR)
 
 
 def _load_rate_limiter_class() -> type:
@@ -116,6 +124,37 @@ class BraveSearchResourcesServerConfig(BaseResourcesServerConfig):
     max_results: int = 10
     debug: bool = False
 
+    # [CUSTOM-BROWSE-FIXES 2026-11-27] User-Agent sent by browse(). httpx's default
+    # ("python-httpx/...") gets a 403 from Wikipedia and most forums; a spoofed desktop-browser
+    # string gets a 429 from Wikipedia instead (Wikimedia's UA policy). The "compatible" crawler
+    # form was the one that worked on the most audited URLs (probe of 453 URLs from the
+    # 2026-11-26 agentic rollout audit).
+    browse_user_agent: str = "Mozilla/5.0 (compatible; NeMoGymBrowse/1.0; +https://github.com/NVIDIA-NeMo/Gym)"
+    # Retried once with this User-Agent when browse_user_agent gets one of these statuses: some
+    # sites (Britannica, newscientist, mathworks) only serve desktop browsers. None disables it.
+    browse_fallback_user_agent: Optional[str] = (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+    )
+    browse_fallback_statuses: List[int] = Field(default_factory=lambda: [403, 406, 429])
+    browse_timeout_sec: float = 10.0
+    # Text extraction (pypdf, trafilatura) is CPU-bound pure Python: it runs in a pool of
+    # processes, so that concurrent PDFs neither serialize on the GIL nor stall the event loop.
+    # Measured on 16 large PDFs at once: 68 s and a 1 s event-loop stall with threads, 11 s and
+    # 61 ms with 8 processes.
+    browse_extract_workers: int = 8
+    browse_extract_timeout_sec: float = 30.0
+    # Only the first pages of a PDF are extracted, to bound pypdf's CPU time. On the audit's PDFs,
+    # 20 pages instead of 50 saved only ~23% of it and dropped content from 6% of the PDF calls.
+    browse_max_pdf_pages: int = 50
+    # [CUSTOM-BROWSE-PROXY-DST 2026-11-30] Startup check that the forward proxy refuses non-public
+    # destinations (see BraveSearchResourcesServer._verified_browse_proxies). Only an unreachable
+    # proxy is retried: a proxy that answers without refusing fails the startup at once. With
+    # these values an unreachable proxy fails it after ~2 minutes, which covers a squidward
+    # renewal without --overlap-resubmit (30-60 s of downtime).
+    browse_proxy_probe_timeout_sec: float = 5.0
+    browse_proxy_probe_attempts: int = 6
+    browse_proxy_probe_retry_sec: float = 15.0
+
     # Optional distributed rate limiter for Brave's own API rate limit, backed by a shared
     # Redis instance (see nemo_rl/utils/redis_job.py in the outer repo, which submits it as a
     # SLURM job and exports its host into NEMO_RL_REDIS_HOST). Disabled by default -- every
@@ -181,27 +220,223 @@ class BraveSearchVerifyResponse(BaseVerifyResponse):
     delegated_response: Optional[Dict[str, Any]] = None
 
 
-def box_parser(output_str: str) -> Optional[str]:
-    if not isinstance(output_str, str):
-        output_str = str(output_str)
+_BOXED = "\\boxed"
+# LaTeX wrappers a model puts around an option letter, e.g. \boxed{\text{C}}.
+_OPTION_WRAPPERS = ("\\textbf", "\\text", "\\mathrm", "\\mathbf", "\\rm ", "\\bf ")
 
+
+def box_parser(output_str: Optional[str]) -> Optional[str]:
+    """Content of the last \\boxed{...} in output_str, matching nested braces, or None.
+
+    [CUSTOM-BOX-PARSER 2026-11-27] Was a non-greedy regex on the first box: it ignored a revised
+    answer in a later box, and cut \\boxed{\\text{C}} at the first closing brace.
+    """
     if output_str is None:
         return None
-    try:
-        match = re.search(r"\\boxed\{(.*?)\}", output_str)
-        parsed_option = match.group(1) if match else None
-        return parsed_option
-    except Exception as e:
-        print(f"Regex error: {e}")
+    if not isinstance(output_str, str):
+        output_str = str(output_str)
+    start = output_str.rfind(_BOXED)
+    while start != -1:
+        i = start + len(_BOXED)
+        while i < len(output_str) and output_str[i].isspace():
+            i += 1
+        if i < len(output_str) and output_str[i] == "{":
+            depth = 0
+            for j in range(i, len(output_str)):
+                if output_str[j] == "{":
+                    depth += 1
+                elif output_str[j] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return output_str[i + 1 : j]
+        start = output_str.rfind(_BOXED, 0, start)
+    return None
+
+
+def _normalize_option(option: Optional[str]) -> Optional[str]:
+    """Strips whitespace and LaTeX wrappers around a boxed option: "{\\text{ C }}" -> "C"."""
+    if option is None:
         return None
+    while True:
+        stripped = option.strip()
+        for wrapper in _OPTION_WRAPPERS:
+            if stripped.startswith(wrapper):
+                stripped = stripped[len(wrapper) :].strip()
+                break
+        if stripped.startswith("{") and stripped.endswith("}"):
+            stripped = stripped[1:-1]
+        if stripped == option:
+            return option
+        option = stripped
 
 
 def _extract_last_assistant_text(body: BraveSearchVerifyRequest) -> Optional[str]:
     last_message = body.response.output[-1]
-    if last_message.type == "message" and last_message.role == "assistant":
-        return last_message.content
-    else:
+    if last_message.type != "message" or last_message.role != "assistant":
         return None
+    # [CUSTOM-BOX-PARSER 2026-11-27] content is a list of output_text parts. It used to be
+    # returned as is, and box_parser ran on its str(), where backslashes are doubled.
+    content = last_message.content
+    if isinstance(content, str):
+        return content
+    return "".join(getattr(part, "text", None) or "" for part in content)
+
+
+class _BlockedURLError(Exception):
+    """browse() refused a URL: non-HTTP scheme, or a host that is not a public internet address."""
+
+
+async def _check_public_url(url: httpx.URL, resolve: bool = True) -> None:
+    """Raises _BlockedURLError unless url is http(s) and its host is a public internet address.
+
+    [CUSTOM-BROWSE-FIXES 2026-11-27] browse() used to fetch any URL, so the model could reach
+    services on the node or the cluster network (e.g. http://localhost:8000 in the 2026-11-26
+    audit). Called for every request, redirects included (event hook in browse()).
+
+    [CUSTOM-BROWSE-PROXY-DST 2026-11-30] Who checks the destination depends on the proxy:
+    - With a forward proxy in the environment, it must refuse non-public destinations: the
+      server checks this at startup and does not start otherwise (see
+      BraveSearchResourcesServer._verified_browse_proxies). browse() then sends every request
+      through it and calls this with resolve=False: only literal IPs are checked here, and
+      hostnames are left to the proxy. The proxy is what connects, and it checks the addresses
+      it resolves itself, so this also covers DNS rebinding (a host that resolves to a public
+      address for one lookup and to a private one for the next), and browse() does not depend
+      on DNS on the node (a node that cannot resolve public names would otherwise refuse every
+      URL).
+    - Without a proxy (e.g. a machine with direct internet access), the host is resolved here
+      and refused if any address is not public. The client resolves it again to connect, so
+      DNS rebinding is not covered. Pinning the
+      checked addresses is not an option behind a proxy: the proxy would get IPs instead of
+      hostnames, which breaks the Host header of plain-http requests, and httpcore ignores
+      sni_hostname in CONNECT tunnels. httpx also ignores CIDR entries in NO_PROXY, so URLs
+      with a 10.x address reach a proxy, not the node directly.
+
+    The host is resolved as raw_host, the IDNA-encoded name httpx connects to: url.host is the
+    Unicode form, which getaddrinfo encodes with IDNA 2003 and may turn into another domain
+    ("straße.de" -> "strasse.de" instead of "xn--strae-oqa.de").
+    """
+    if url.scheme not in ("http", "https"):
+        raise _BlockedURLError(f"unsupported URL scheme {url.scheme!r}")
+    host = url.raw_host.decode("ascii")
+    if not host:
+        raise _BlockedURLError("URL has no host")
+    try:
+        addresses = [ipaddress.ip_address(host)]
+    except ValueError:
+        if not resolve:
+            return
+        try:
+            infos = await asyncio.get_running_loop().getaddrinfo(host, url.port or 443)
+        except OSError as e:
+            raise _BlockedURLError(f"could not resolve host {url.host!r}") from e
+        addresses = [ipaddress.ip_address(info[4][0].split("%", 1)[0]) for info in infos]
+    for address in addresses:
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+            address = address.ipv4_mapped
+        if not address.is_global:
+            raise _BlockedURLError(f"host {url.host!r} is not a public internet address")
+
+
+# [CUSTOM-BROWSE-PROXY-DST 2026-11-30] Squid adds this header to the responses it generates itself
+# (a refusal, a DNS failure), as opposed to the ones it relays from the site.
+_SQUID_ERROR_HEADER = "x-squid-error"
+# A destination the proxy must refuse: Squid answers 403 ERR_ACCESS_DENIED if it denies non-public
+# destinations, and tries to connect (ERR_CONNECT_FAIL or a page) if it does not.
+_PROXY_PROBE_URL = "http://127.0.0.1/"
+
+
+def _env_proxies() -> Dict[str, str]:
+    """Forward proxies set in the environment, by URL scheme; lowercase variables win, as in httpx."""
+    proxies = {}
+    for scheme in ("http", "https"):
+        proxy_url = os.environ.get(f"{scheme}_proxy") or os.environ.get(f"{scheme.upper()}_PROXY")
+        if proxy_url:
+            proxies[scheme] = proxy_url
+    return proxies
+
+
+def _proxy_transport(proxy_url: str) -> httpx.AsyncBaseTransport:
+    return httpx.AsyncHTTPTransport(proxy=proxy_url)
+
+
+def _redact_proxy_url(proxy_url: str) -> str:
+    url = httpx.URL(proxy_url)
+    return f"{url.scheme}://{url.host}:{url.port}"
+
+
+class ProxyCheckError(RuntimeError):
+    """The forward proxy in the environment cannot be used by browse(): see _verified_browse_proxies."""
+
+
+async def _proxy_denies_non_public(proxy_url: str, timeout: float) -> Optional[bool]:
+    """Whether the forward proxy at proxy_url refuses a loopback destination with Squid's ERR_ACCESS_DENIED.
+
+    True: it does. False: it answered without refusing (final). None: it could not be reached (worth a retry).
+    """
+    try:
+        async with httpx.AsyncClient(
+            transport=_proxy_transport(proxy_url), trust_env=False, timeout=timeout
+        ) as client:
+            response = await client.get(_PROXY_PROBE_URL)
+    except httpx.HTTPError as e:
+        logger.warning(f"brave_search: proxy check failed for {_redact_proxy_url(proxy_url)}: {type(e).__name__}: {e}")
+        return None
+    return response.status_code == 403 and response.headers.get(_SQUID_ERROR_HEADER, "").startswith(
+        "ERR_ACCESS_DENIED"
+    )
+
+
+def _proxy_refusal(response: httpx.Response) -> Optional[str]:
+    """The reason the proxy refused the request, if response is Squid's own refusal or DNS error."""
+    squid_error = response.headers.get(_SQUID_ERROR_HEADER, "")
+    host = response.request.url.host
+    if squid_error.startswith("ERR_DNS_FAIL"):
+        return f"could not resolve host {host!r}"
+    if squid_error.startswith("ERR_ACCESS_DENIED"):
+        return f"the proxy refused {host!r} (only public internet addresses on ports 80 and 443 are allowed)"
+    return None
+
+
+def _proxy_tunnel_refusal(error: httpx.ProxyError, url: str) -> Optional[str]:
+    """The reason the proxy refused an https request, from the ProxyError httpcore raises on a failed CONNECT.
+
+    httpcore drops the CONNECT response, X-Squid-Error included, and keeps only "<status> <reason>": a 403
+    is a refusal, a 503 a DNS or connection failure (the two cannot be told apart without the header).
+    """
+    try:
+        host = error.request.url.host
+    except RuntimeError:  # no request attached to the exception
+        host = httpx.URL(url).host
+    status = str(error).split(" ", 1)[0]
+    if status == "403":
+        return f"the proxy refused {host!r} (only public internet addresses on ports 80 and 443 are allowed)"
+    if status == "503":
+        return f"could not resolve or connect to host {host!r}"
+    return None
+
+
+def _extract_page_text(
+    content: bytes, content_type: str, encoding: Optional[str], max_pdf_pages: int
+) -> Optional[str]:
+    """Text of a fetched page: trafilatura for HTML, pypdf for PDF, as is for plain text.
+
+    Runs in a worker process of BraveSearchResourcesServer's extraction pool, so it takes the
+    response's parts rather than the httpx.Response.
+    """
+    logging.getLogger("pypdf").setLevel(logging.ERROR)
+    content_type = content_type.lower()
+    if "application/pdf" in content_type or content[:5] == b"%PDF-":
+        reader = pypdf.PdfReader(io.BytesIO(content))
+        return "\n".join(page.extract_text() or "" for page in reader.pages[:max_pdf_pages]).strip() or None
+    text = content.decode(encoding or "utf-8", errors="replace")
+    if content_type.startswith(("text/plain", "text/markdown")):
+        return text.strip() or None
+    return trafilatura.extract(text)
+
+
+# Extra wait, on top of browse_extract_timeout_sec, before the workers of a retired extraction
+# pool are killed (see BraveSearchResourcesServer._retire_extract_pool).
+_EXTRACT_POOL_KILL_GRACE_SEC = 1.0
 
 
 class BraveSearchResourcesServer(SimpleResourcesServer):
@@ -211,6 +446,100 @@ class BraveSearchResourcesServer(SimpleResourcesServer):
     _mcp_session: Optional[ClientSession] = None
     _mcp_process: Optional[subprocess.Popen] = None
     _rate_limiter: Optional["RateLimiter"] = None
+    _extract_pool: Optional[ProcessPoolExecutor] = None
+    # Pools retired after a timeout, until their workers are killed.
+    _retired_extract_pools: set = PrivateAttr(default_factory=set)
+    # Forward proxies (by URL scheme) that browse() sends every request through, set at startup after
+    # checking that they refuse non-public destinations (see _check_public_url). None: no proxy in
+    # the environment, browse() connects directly and checks hosts itself.
+    _browse_proxies: Optional[Dict[str, str]] = None
+
+    async def _verified_browse_proxies(self) -> Optional[Dict[str, str]]:
+        """The environment's forward proxies, after checking that they refuse non-public destinations.
+
+        Returns None without a proxy. Raises ProxyCheckError if a proxy is set for only one of http and
+        https, answers without refusing a loopback destination, or stays unreachable after
+        browse_proxy_probe_attempts attempts: browse() relies on the proxy to refuse non-public hosts.
+        """
+        proxies = _env_proxies()
+        if not proxies:
+            logger.warning(
+                "brave_search: no forward proxy; browse() resolves hosts itself and refuses non-public ones, "
+                "which does not cover DNS rebinding"
+            )
+            return None
+        redacted = {scheme: _redact_proxy_url(url) for scheme, url in proxies.items()}
+        if set(proxies) != {"http", "https"}:
+            raise ProxyCheckError(
+                f"forward proxy set only for {sorted(proxies)} ({redacted}): set http_proxy and https_proxy both"
+            )
+        for proxy_url in set(proxies.values()):
+            await self._check_proxy(proxy_url)
+        logger.info(
+            f"brave_search: forward proxy {redacted} refuses non-public destinations; browse() sends every "
+            "request through it"
+        )
+        return proxies
+
+    async def _check_proxy(self, proxy_url: str) -> None:
+        """Raises ProxyCheckError unless the proxy refuses non-public destinations; retries only if unreachable."""
+        attempts = self.config.browse_proxy_probe_attempts
+        for attempt in range(1, attempts + 1):
+            denies = await _proxy_denies_non_public(proxy_url, self.config.browse_proxy_probe_timeout_sec)
+            if denies is True:
+                return
+            if denies is False:
+                raise ProxyCheckError(
+                    f"forward proxy {_redact_proxy_url(proxy_url)} does not refuse non-public destinations: start "
+                    "squidward with DENY_NON_PUBLIC_DST=true (or --deny-non-public-dst)"
+                )
+            if attempt < attempts:
+                logger.warning(
+                    f"brave_search: forward proxy {_redact_proxy_url(proxy_url)} unreachable (attempt "
+                    f"{attempt}/{attempts}); retrying in {self.config.browse_proxy_probe_retry_sec:g}s"
+                )
+                await asyncio.sleep(self.config.browse_proxy_probe_retry_sec)
+        raise ProxyCheckError(f"forward proxy {_redact_proxy_url(proxy_url)} unreachable after {attempts} attempts")
+
+    def _get_extract_pool(self) -> ProcessPoolExecutor:
+        if self._extract_pool is None:
+            # forkserver, not fork: this process runs uvicorn, the MCP client and other threads.
+            self._extract_pool = ProcessPoolExecutor(
+                max_workers=self.config.browse_extract_workers,
+                mp_context=multiprocessing.get_context("forkserver"),
+            )
+        return self._extract_pool
+
+    def _shutdown_extract_pool(self) -> None:
+        if self._extract_pool is not None:
+            self._extract_pool.shutdown(wait=False, cancel_futures=True)
+            self._extract_pool = None
+
+    def _retire_extract_pool(self, pool: ProcessPoolExecutor) -> None:
+        """Stops using pool after one of its jobs timed out, and later kills its workers.
+
+        wait_for() gives up on a job but cannot stop it, so a few slow pages could occupy every
+        worker and make all later extractions time out. The next call gets a fresh pool. Every
+        job sent to this one started its browse_extract_timeout_sec countdown before now, so
+        once that time has passed each has finished or been given up on, and killing the
+        workers interrupts no request.
+        """
+        if pool in self._retired_extract_pools:
+            return
+        if self._extract_pool is pool:
+            self._extract_pool = None
+        self._retired_extract_pools.add(pool)
+        asyncio.get_running_loop().call_later(
+            self.config.browse_extract_timeout_sec + _EXTRACT_POOL_KILL_GRACE_SEC, self._kill_extract_pool, pool
+        )
+
+    def _kill_extract_pool(self, pool: ProcessPoolExecutor) -> None:
+        self._retired_extract_pools.discard(pool)
+        # _processes is private (Python 3.14 adds a public kill_workers()); shutdown() clears it.
+        processes = list((pool._processes or {}).values())
+        pool.shutdown(wait=False, cancel_futures=True)
+        for process in processes:
+            process.kill()
 
     def setup_webserver(self) -> FastAPI:
         app = super().setup_webserver()
@@ -237,6 +566,7 @@ class BraveSearchResourcesServer(SimpleResourcesServer):
 
         @asynccontextmanager
         async def lifespan_wrapper(app):
+            self._browse_proxies = await self._verified_browse_proxies()
             if self.config.brave_mcp_base_url is None:
                 self._start_local_mcp_server()
             await self._connect_mcp_session()
@@ -246,6 +576,9 @@ class BraveSearchResourcesServer(SimpleResourcesServer):
             finally:
                 await self._close_mcp_session()
                 self._stop_local_mcp_server()
+                self._shutdown_extract_pool()
+                for pool in list(self._retired_extract_pools):
+                    self._kill_extract_pool(pool)
 
         app.router.lifespan_context = lifespan_wrapper
 
@@ -425,20 +758,96 @@ class BraveSearchResourcesServer(SimpleResourcesServer):
         # at most a few times per rollout turn, not at the 16k-concurrent-request scale that
         # mandate is about). trafilatura is still used for the network-free HTML-to-text
         # extraction step below, which is the part actually worth keeping it for.
+        #
+        # [CUSTOM-BROWSE-FIXES 2026-11-27] 70% of browse calls failed in the 2026-11-26 audit:
+        # httpx's default User-Agent got 403s (Wikipedia: 370/370), PDFs and text/plain pages
+        # came back as "No text found", and non-200 answers as an uninformative "No HTML found".
+        # Now: a crawler User-Agent (browser one as fallback), PDF and plain-text extraction in a
+        # process pool, the HTTP status in the error, and no requests to loopback/private
+        # addresses (see _check_public_url).
+        #
+        # [CUSTOM-BROWSE-PROXY-DST 2026-11-30] Behind a proxy that refuses non-public destinations
+        # (_browse_proxies), every request goes through it, NO_PROXY included, and the proxy checks
+        # hostnames; its own refusals and DNS errors come back as the usual "URL not allowed" errors.
+        proxies = self._browse_proxies
+        if proxies is None:
+            client_kwargs: Dict[str, Any] = {}
+        else:
+            client_kwargs = {
+                "trust_env": False,
+                "mounts": {f"{scheme}://": _proxy_transport(url) for scheme, url in proxies.items()},
+            }
+
+        async def check_request(request: httpx.Request) -> None:
+            await _check_public_url(request.url, resolve=proxies is None)
+
+        def refusal(response: httpx.Response) -> Optional[str]:
+            return _proxy_refusal(response) if proxies is not None else None
+
         try:
-            async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
+            async with httpx.AsyncClient(
+                follow_redirects=True,
+                timeout=self.config.browse_timeout_sec,
+                headers={"User-Agent": self.config.browse_user_agent},
+                event_hooks={"request": [check_request]},
+                **client_kwargs,
+            ) as client:
                 response = await client.get(body.url)
-            html = response.text if response.status_code == 200 else None
-            if html:
-                text = trafilatura.extract(html)
-                if text and len(text.split()) > 10000:
-                    text = text[:5000] + "..." + text[-5000:]
-                if text:
-                    return BaseGetPageContentResponse(page_content=text)
-                else:
-                    return BaseGetPageContentResponse(page_content="No text found")
-            else:
-                return BaseGetPageContentResponse(page_content="No HTML found")
+                fallback_ua = self.config.browse_fallback_user_agent
+                if (
+                    fallback_ua
+                    and response.status_code in self.config.browse_fallback_statuses
+                    and refusal(response) is None
+                ):
+                    response = await client.get(body.url, headers={"User-Agent": fallback_ua})
+            if not response.is_success:
+                reason = refusal(response)
+                if reason is not None:
+                    return BaseGetPageContentResponse(page_content=f"Error: URL not allowed: {reason}")
+                return BaseGetPageContentResponse(
+                    page_content=f"Error: HTTP {response.status_code} {response.reason_phrase}"
+                )
+            pool = self._get_extract_pool()
+            try:
+                text = await asyncio.wait_for(
+                    asyncio.get_running_loop().run_in_executor(
+                        pool,
+                        _extract_page_text,
+                        response.content,
+                        response.headers.get("content-type", ""),
+                        response.encoding,
+                        self.config.browse_max_pdf_pages,
+                    ),
+                    timeout=self.config.browse_extract_timeout_sec,
+                )
+            except TimeoutError:
+                # The worker keeps going: the pool is retired, and its workers killed later.
+                logger.warning(f"brave_search.browse() text extraction timed out for url={body.url!r}")
+                self._retire_extract_pool(pool)
+                return BaseGetPageContentResponse(page_content="Error: could not extract the page text in time")
+            except BrokenProcessPool:
+                # A worker died (e.g. killed for memory): the pool rejects all work from now on.
+                logger.error(f"brave_search.browse() extraction pool broke on url={body.url!r}; recreating it")
+                if self._extract_pool is pool:
+                    self._shutdown_extract_pool()
+                return BaseGetPageContentResponse(page_content="Error: could not extract the page text")
+            if not text:
+                return BaseGetPageContentResponse(page_content="No text found")
+            if len(text.split()) > 10000:
+                text = text[:5000] + "..." + text[-5000:]
+            return BaseGetPageContentResponse(page_content=text)
+        except _BlockedURLError as e:
+            return BaseGetPageContentResponse(page_content=f"Error: URL not allowed: {e}")
+        except httpx.TimeoutException:
+            return BaseGetPageContentResponse(
+                page_content=f"Error: timed out after {self.config.browse_timeout_sec:g}s"
+            )
+        except httpx.ProxyError as e:
+            reason = _proxy_tunnel_refusal(e, body.url) if proxies is not None else None
+            if reason is not None:
+                return BaseGetPageContentResponse(page_content=f"Error: URL not allowed: {reason}")
+            logger.error(f"brave_search.browse() failed for url={body.url!r}: {type(e).__name__}: {e}")
+            return BaseGetPageContentResponse(page_content=f"Error: Unexpected error = {str(e)}")
         except Exception as e:
             # [ADDED 2026-11-04] See the matching comment in search() -- trafilatura.fetch_url
             # is a genuine internet-bound call (through the proxy when enabled), so a failure
@@ -457,9 +866,10 @@ class BraveSearchResourcesServer(SimpleResourcesServer):
         verifier_type = body.verifier_type or self.config.default_verifier
 
         if verifier_type == self.config.default_verifier:
-            expected_answer = body.expected_answer
+            # Normalized like the response, so an expected "{C}" or "C " still matches.
+            expected_answer = _normalize_option(body.expected_answer)
             response_text = _extract_last_assistant_text(body)
-            parsed_option = box_parser(response_text)
+            parsed_option = _normalize_option(box_parser(response_text))
             reward = 1.0 if parsed_option == expected_answer else 0.0
             return BraveSearchVerifyResponse(**body.model_dump(), reward=reward, parsed_option=parsed_option)
 
