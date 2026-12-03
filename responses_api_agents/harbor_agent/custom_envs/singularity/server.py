@@ -21,6 +21,11 @@ how it interacts with Docker containers.
 
 Usage (inside container):
     python server.py --port 8000 --workdir /app
+    python server.py --fd 3 --proxy-forward 39128:/.hbnet/proxy.sock --workdir /app
+
+[CUSTOM] With network isolation (SingularityEnvironment, singularity_network_isolation) the
+server listens on an inherited unix-socket fd instead of a TCP port, and relays the
+container's proxy traffic (see proxy_forwarder.py) in a thread of its own process.
 """
 
 import argparse
@@ -31,6 +36,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from contextlib import asynccontextmanager
 from typing import Dict, Optional
 
@@ -491,16 +497,45 @@ def setup_singularity_environment(workdir: str) -> None:
 
 def main():
     parser = argparse.ArgumentParser(description="FastAPI server for Singularity container")
-    parser.add_argument("--port", type=int, required=True, help="Port to listen on")
+    listen = parser.add_mutually_exclusive_group(required=True)
+    listen.add_argument("--port", type=int, help="Port to listen on (127.0.0.1)")
+    # [CUSTOM] Network isolation: a listening socket created by the host and inherited as
+    # this fd. It exists in no filesystem the container sees.
+    listen.add_argument("--fd", type=int, help="Inherited listening socket to serve on")
+    parser.add_argument(
+        "--proxy-forward",
+        type=str,
+        default=None,
+        metavar="PORT:UNIX_SOCKET",
+        help="[CUSTOM] Relay 127.0.0.1:PORT to UNIX_SOCKET (the host's proxy forwarder)",
+    )
     parser.add_argument("--workdir", type=str, default="/app", help="Working directory")
     args = parser.parse_args()
 
     # Setup logging first so all subsequent messages are captured
     setup_logging()
 
-    logger.debug(f"Starting server on port {args.port}, workdir={args.workdir}")
+    listen_on = f"fd {args.fd}" if args.fd is not None else f"port {args.port}"
+    logger.debug(f"Starting server on {listen_on}, workdir={args.workdir}")
 
     setup_singularity_environment(args.workdir)
+
+    # [CUSTOM] The proxy forwarder runs as a thread of this process: the agent cannot kill it
+    # without killing the server, which ends the trial anyway. bootstrap.sh's temporary
+    # forwarder (for setup.sh) may still be releasing the port: retry briefly.
+    if args.proxy_forward:
+        from proxy_forwarder import start_proxy_forwarder
+
+        port, unix_path = args.proxy_forward.split(":", 1)
+        for attempt in range(50):
+            try:
+                start_proxy_forwarder(int(port), unix_path)
+                break
+            except OSError:
+                if attempt == 49:
+                    raise
+                time.sleep(0.1)
+        logger.debug(f"Proxy forwarder on 127.0.0.1:{port} -> {unix_path}")
 
     # Build uvicorn kwargs; R2E-Gym images may have old uvicorn (0.15) without these args
     uvicorn_kwargs = {
@@ -518,6 +553,9 @@ def main():
             uvicorn_kwargs["timeout_keep_alive"] = 120
     except (ValueError, TypeError):
         pass
+    if args.fd is not None:
+        del uvicorn_kwargs["host"], uvicorn_kwargs["port"]
+        uvicorn_kwargs["fd"] = args.fd
     uvicorn.run(app, **uvicorn_kwargs)
 
 

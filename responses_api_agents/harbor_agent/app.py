@@ -206,6 +206,10 @@ def _container_proxy_env() -> dict[str, str]:
     calls (cluster IPs, which httpx does not match against NO_PROXY CIDR entries) through
     the proxy, which rejects ports other than 80/443.
 
+    With singularity_network_isolation (the default) these variables tell the Singularity
+    environment which proxy to relay to: the container gets 127.0.0.1:<forwarder port>
+    instead (see SingularityEnvironment._start_isolated_server).
+
     Returns:
         SINGULARITYENV_<var> for each proxy variable set here; empty without a proxy.
     """
