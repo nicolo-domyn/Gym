@@ -31,6 +31,8 @@ import signal
 import socket
 import subprocess
 import tempfile
+import urllib.parse
+from collections.abc import Mapping
 from pathlib import Path
 
 import httpx
@@ -198,6 +200,187 @@ def _process_cmdline(pid: int) -> str:
         return "?"
 
 
+# [CUSTOM] Network isolation (singularity_network_isolation, see _start_isolated_server).
+# Port of the proxy forwarder inside the container: no task uses it (3128 and 8888 are used).
+_PROXY_FORWARDER_PORT = 39128
+# Where the host's proxy socket is bound, read-only, in the container.
+_CONTAINER_NET_DIR = "/.hbnet"
+_PROXY_ENV_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy")
+_ISOLATED_NO_PROXY = "localhost,127.0.0.1,::1"
+# sun_path holds 107 bytes plus the terminator; keep a margin.
+_MAX_UNIX_SOCKET_PATH = 100
+
+
+def _host_proxy(environ: Mapping[str, str]) -> urllib.parse.SplitResult | None:
+    """[CUSTOM] The proxy the container must reach, from the SINGULARITYENV_ proxy variables.
+
+    harbor_agent/app.py (_container_proxy_env) sets them in the trial's environment. HTTPS
+    is preferred; one forwarder serves both schemes, so HTTP and HTTPS must name the same
+    proxy.
+
+    Args:
+        environ: Environment of the trial (os.environ).
+
+    Returns:
+        The parsed proxy URL (credentials included), or None when no proxy is set.
+
+    Raises:
+        ValueError: if the variables name different proxies, or a URL lacks host or port.
+    """
+    urls = [
+        environ[f"SINGULARITYENV_{var}"]
+        for var in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+        if environ.get(f"SINGULARITYENV_{var}")
+    ]
+    if not urls:
+        return None
+    parsed = [urllib.parse.urlsplit(url) for url in urls]
+    if any(not p.hostname or not p.port for p in parsed):
+        raise ValueError("The proxy URL must include a host and a port")
+    if len({(p.hostname, p.port) for p in parsed}) > 1:
+        raise ValueError("HTTP and HTTPS proxies differ: a network-isolated container can reach only one")
+    return parsed[0]
+
+
+def _isolated_proxy_env(proxy: urllib.parse.SplitResult) -> dict[str, str]:
+    """[CUSTOM] SINGULARITYENV_ proxy variables pointing at the forwarder in the container.
+
+    The credentials of the real proxy are kept: the forwarders relay bytes, the proxy still
+    authenticates the client.
+
+    Args:
+        proxy: The real proxy (see _host_proxy).
+
+    Returns:
+        SINGULARITYENV_<var> for the four proxy variables (127.0.0.1:_PROXY_FORWARDER_PORT)
+        and for NO_PROXY/no_proxy (loopback only).
+    """
+    userinfo = proxy.netloc.rpartition("@")[0]
+    url = f"http://{userinfo + '@' if userinfo else ''}127.0.0.1:{_PROXY_FORWARDER_PORT}"
+    env = {f"SINGULARITYENV_{var}": url for var in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")}
+    env.update({f"SINGULARITYENV_{var}": _ISOLATED_NO_PROXY for var in ("NO_PROXY", "no_proxy")})
+    return env
+
+
+def _hosts_file(hostname: str) -> str:
+    """[CUSTOM] /etc/hosts for a network-isolated container.
+
+    The images' /etc/hosts is empty (the host's is not bound: --no-mount bind-paths) and the
+    cluster DNS resolved `localhost`; without network that fails, and so would every test
+    reaching a server on http://localhost. The node's hostname maps to loopback too, the
+    only address the container has.
+
+    Args:
+        hostname: The node's hostname (what gethostname() returns in the container).
+
+    Returns:
+        The file's content.
+    """
+    names = list(dict.fromkeys(["localhost", "localhost.localdomain", hostname, hostname.split(".")[0]]))
+    return f"127.0.0.1\t{' '.join(names)}\n::1\tlocalhost ip6-localhost ip6-loopback\n"
+
+
+class _ProxyForwarder:
+    """[CUSTOM] Host side of a network-isolated container's proxy path: unix socket -> proxy.
+
+    The socket is bound read-only into the container, where the exec server relays
+    127.0.0.1:_PROXY_FORWARDER_PORT to it. Runs in the trial's event loop, one per container.
+    Measured on a compute node (2026-12-02): one 210 MB download at 109 MB/s used 11% of a
+    core; 8 containers downloading at once reached 117 MB/s in total (the proxy's limit)
+    with at most 1.4 ms of event-loop delay.
+
+    Attributes:
+        refused: Connections closed because max_connections were already being relayed.
+    """
+
+    _BUFFER_SIZE = 262144
+
+    def __init__(self, path: Path, host: str, port: int, max_connections: int = 128):
+        """Configure the forwarder; start() creates the socket.
+
+        Args:
+            path: Unix socket to create (its directory is bound into the container).
+            host: Proxy host.
+            port: Proxy port.
+            max_connections: Connections relayed at once; further ones are closed.
+        """
+        self._path = path
+        self._host = host
+        self._port = port
+        self._max_connections = max_connections
+        self._server: asyncio.Server | None = None
+        self._active = 0
+        self.refused = 0
+
+    async def start(self) -> None:
+        """Create the unix socket and start accepting connections."""
+        self._server = await asyncio.start_unix_server(self._handle, path=str(self._path))
+
+    async def _pump(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """Copy reader to writer until EOF, then half-close writer so the peer sees it.
+
+        Args:
+            reader: Stream to read from.
+            writer: Stream to write to; its write side is closed at the end.
+        """
+        try:
+            while data := await reader.read(self._BUFFER_SIZE):
+                writer.write(data)
+                await writer.drain()
+        except OSError:
+            pass
+        finally:
+            try:
+                if writer.can_write_eof():
+                    writer.write_eof()
+            except (OSError, RuntimeError):
+                pass
+
+    async def _handle(self, client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter) -> None:
+        """Relay one container connection to the proxy, in both directions.
+
+        The client is closed without an answer when the limit is reached or the proxy
+        cannot be reached within 10 seconds.
+
+        Args:
+            client_reader: Reader of the container's connection.
+            client_writer: Writer of the container's connection.
+        """
+        if self._active >= self._max_connections:
+            self.refused += 1
+            client_writer.close()
+            return
+        self._active += 1
+        upstream_writer = None
+        try:
+            upstream_reader, upstream_writer = await asyncio.wait_for(
+                asyncio.open_connection(self._host, self._port), timeout=10
+            )
+            await asyncio.gather(
+                self._pump(client_reader, upstream_writer), self._pump(upstream_reader, client_writer)
+            )
+        except (OSError, asyncio.TimeoutError):
+            pass
+        finally:
+            for writer in (upstream_writer, client_writer):
+                if writer is not None:
+                    writer.close()
+            self._active -= 1
+
+    async def close(self) -> None:
+        """Stop accepting and close open connections (waits at most 5 seconds)."""
+        if self._server is None:
+            return
+        self._server.close()
+        if hasattr(self._server, "close_clients"):  # Python >= 3.13
+            self._server.close_clients()
+        try:
+            await asyncio.wait_for(self._server.wait_closed(), timeout=5)
+        except asyncio.TimeoutError:
+            pass
+        self._server = None
+
+
 class SingularityEnvironment(BaseEnvironment):
     """
     Singularity-based environment for HPC clusters.
@@ -236,6 +419,14 @@ class SingularityEnvironment(BaseEnvironment):
             was filled by the verifier's `pip install` of test dependencies (ENOSPC). The
             directory is new for every container and removed in stop(), so nothing is
             shared between trials, and the host $HOME is never touched.
+        singularity_network_isolation: [CUSTOM] Run every container in its own network
+            namespace with only loopback (default True; see _start_isolated_server). The
+            ports a task opens no longer collide between trials, the exec server is not
+            reachable from other containers, and the only way out is the proxy. False keeps
+            the shared host network and the TCP exec server.
+        singularity_socket_dir: [CUSTOM] Host directory for the per-container unix sockets of
+            network isolation (default /tmp). Socket paths are limited to ~107 bytes, so it
+            must be short: not $TMPDIR, which may point to a long Lustre path.
         workdir: Container working directory override.
     """
 
@@ -251,11 +442,16 @@ class SingularityEnvironment(BaseEnvironment):
         singularity_no_mount: str | None = None,
         singularity_fakeroot: bool = True,
         singularity_scratch_dir: Path | str | None = None,
+        singularity_network_isolation: bool = True,
+        singularity_socket_dir: Path | str = "/tmp",
         workdir: str | None = None,
         *args,
         **kwargs,
     ):
         self._fakeroot = singularity_fakeroot
+        # Set before super().__init__(): the base class checks can_disable_internet there.
+        self._network_isolation = singularity_network_isolation
+        self._socket_base = str(singularity_socket_dir)
         self._scratch_base = str(singularity_scratch_dir) if singularity_scratch_dir else None
         if singularity_image_cache_dir:
             self._image_cache_dir = Path(singularity_image_cache_dir)
@@ -284,6 +480,10 @@ class SingularityEnvironment(BaseEnvironment):
         self._stream_task: asyncio.Task | None = None
         self._memory_watchdog_task: asyncio.Task | None = None
         self._http_client: httpx.AsyncClient | None = None
+        # [CUSTOM] Network isolation: per-container directory of the exec and proxy sockets
+        # and of /etc/hosts, and the host side of the proxy path.
+        self._run_dir: Path | None = None
+        self._proxy_forwarder: _ProxyForwarder | None = None
 
         self._memory_limit_bytes = self.task_env_config.memory_mb * 1024 * 1024
         self._memory_limit_exceeded: str | None = None
@@ -310,7 +510,8 @@ class SingularityEnvironment(BaseEnvironment):
 
     @property
     def can_disable_internet(self) -> bool:
-        return False
+        # [CUSTOM] With network isolation, allow_internet=false just leaves the proxy out.
+        return self._network_isolation
 
     @property
     def _is_sif_image(self) -> bool:
@@ -447,8 +648,10 @@ class SingularityEnvironment(BaseEnvironment):
     async def _start_server(self) -> None:
         """Start the FastAPI server inside the Singularity container.
 
-        Uses port reservation with retry logic to handle race conditions where
-        another process might grab the port between reservation and binding.
+        [CUSTOM] With network isolation (the default) see _start_isolated_server. Otherwise
+        the server listens on a TCP port of the shared host network, with port reservation
+        and retry logic to handle race conditions where another process might grab the port
+        between reservation and binding.
         """
         # Create staging directory for file transfers (done once, outside retry loop)
         self._staging_dir = Path(tempfile.mkdtemp(prefix="singularity_staging_"))
@@ -458,6 +661,8 @@ class SingularityEnvironment(BaseEnvironment):
         server_script = Path(__file__).parent / "server.py"
         staging_server = self._staging_dir / "_hbexec.py"
         shutil.copy(server_script, staging_server)
+        # [CUSTOM] Imported by the server (--proxy-forward) and run by bootstrap during setup.sh.
+        shutil.copy(Path(__file__).parent / "proxy_forwarder.py", self._staging_dir / "proxy_forwarder.py")
 
         # Create bootstrap script: run task setup once, then start server.
         # Server is invoked as "_hbexec.py" (non-obvious name so agent kill commands
@@ -487,10 +692,36 @@ class SingularityEnvironment(BaseEnvironment):
             '    find "$HARBOR_STAGING" -mindepth 1 -maxdepth 1 -exec cp -a {} "$WORKDIR"/ \\;\n'
             "fi\n"
             "\n"
+            "# [CUSTOM] Network isolation (singularity_network_isolation). HARBOR_EXEC_FD is the exec\n"
+            "# server's listening socket, inherited from the host: it is closed for everything started\n"
+            "# here (setup.sh and whatever it leaves running), so that only the server holds it.\n"
+            "# HARBOR_PROXY_FORWARD=<port>:<unix socket> runs a temporary proxy forwarder while\n"
+            "# setup.sh runs (it may install packages); afterwards the server relays the proxy itself.\n"
+            'EXEC_FD="${HARBOR_EXEC_FD:-}"\n'
+            'PROXY_FORWARD="${HARBOR_PROXY_FORWARD:-}"\n'
+            "unset HARBOR_EXEC_FD HARBOR_PROXY_FORWARD\n"
+            "\n"
             "# Run task-specific setup from staging (the files above are already in the workdir)\n"
             'if [ -f "$HARBOR_STAGING/setup.sh" ]; then\n'
+            '    FWD_PID=""\n'
+            '    if [ -n "$PROXY_FORWARD" ]; then\n'
+            '        FWD_PORT="${PROXY_FORWARD%%:*}"\n'
+            '        python3 /staging/proxy_forwarder.py "$FWD_PORT" "${PROXY_FORWARD#*:}" {EXEC_FD}<&- &\n'
+            "        FWD_PID=$!\n"
+            "        for _ in $(seq 50); do\n"
+            '            (exec 3<>"/dev/tcp/127.0.0.1/$FWD_PORT") 2>/dev/null && break\n'
+            "            sleep 0.1\n"
+            "        done\n"
+            "    fi\n"
             '    echo "[harbor] Running task setup.sh..." >&2\n'
-            '    bash "$HARBOR_STAGING/setup.sh"\n'
+            '    if [ -n "$EXEC_FD" ]; then\n'
+            '        bash "$HARBOR_STAGING/setup.sh" {EXEC_FD}<&-\n'
+            "    else\n"
+            '        bash "$HARBOR_STAGING/setup.sh"\n'
+            "    fi\n"
+            '    if [ -n "$FWD_PID" ]; then\n'
+            '        kill "$FWD_PID" 2>/dev/null; wait "$FWD_PID" 2>/dev/null\n'
+            "    fi\n"
             "fi\n"
             "\n"
             "# Find a Python with uvicorn available\n"
@@ -512,6 +743,10 @@ class SingularityEnvironment(BaseEnvironment):
         )
         bootstrap_script.chmod(0o755)
 
+        if self._network_isolation:
+            await self._start_isolated_server()
+            return
+
         # Try to start server with retry logic for port conflicts
         max_port_retries = 3
         last_error = None
@@ -521,71 +756,12 @@ class SingularityEnvironment(BaseEnvironment):
             reserved_socket, port = self._reserve_port()
             self._server_port = port
 
-            # Build singularity command
-            # Note: --memory and --cpus flags are NOT used because they require cgroups
-            # support (systemd running as init), which is typically not available on HPC
-            # clusters. Resource limits should be enforced at the SLURM level instead
-            # (via --mem, --cpus-per-task in sbatch/srun).
-            # Mount task environment/files so setup.sh can run before server (e.g. install Python/uvicorn)
-            env_files_dir = self.environment_dir / "files"
-            bind_mounts = [
-                "-B",
-                f"{self._staging_dir}:/staging",
-                "-B",
-                f"{self.trial_paths.verifier_dir}:{EnvironmentPaths.verifier_dir}",
-                "-B",
-                f"{self.trial_paths.agent_dir}:{EnvironmentPaths.agent_dir}",
-            ]
-            if env_files_dir.exists():
-                bind_mounts.extend(["-B", f"{env_files_dir}:/staging/env_files:ro"])
-            # --no-mount: default home,tmp,bind-paths so host $HOME is not mounted
-            # (avoid altering host .bashrc/.bash_profile). Override via
-            # harbor_environment_kwargs singularity_no_mount (use "" to allow all mounts).
-            no_mount_args: list[str] = []
-            singularity_no_mount = self._singularity_no_mount
-            if singularity_no_mount is None:
-                singularity_no_mount = "home,tmp,bind-paths"
-            if singularity_no_mount:
-                for part in singularity_no_mount.split(","):
-                    part = part.strip()
-                    if part:
-                        no_mount_args.extend(["--no-mount", part])
-            # [CUSTOM] Fresh host-side scratch for /tmp and $HOME (see singularity_scratch_dir in
-            # the class docstring). Recreated on every attempt so a retry never sees what a
-            # failed attempt wrote. Inside the container $HOME is the user's passwd home
-            # (/root under --fakeroot); --scratch puts an empty directory over that path, the
-            # host home itself is never mounted.
-            self._remove_scratch_dir()
-            self._scratch_dir = Path(tempfile.mkdtemp(prefix="singularity_scratch_", dir=self._scratch_base))
-            container_home = "/root" if self._fakeroot else pwd.getpwuid(os.getuid()).pw_dir
-            scratch_args = ["-W", str(self._scratch_dir), "--scratch", "/tmp", "--scratch", container_home]
-            # Use exec + wrapper so /app exists before runtime chdir to image WORKDIR (R2E-Gym has no /app)
-            bootstrap_cmd = [
-                "bash",
-                "-c",
-                'exec /staging/bootstrap.sh "$@"',
-                "bash",
-                self._workdir,
-                "/staging/_hbexec.py",
-                "--port",
-                str(self._server_port),
-                "--workdir",
-                self._workdir,
-            ]
             cmd = [
                 "singularity",
                 "exec",
-                *no_mount_args,
-                "--pwd",
-                self._workdir,
-                "--writable-tmpfs",
-                *(["--fakeroot"] if self._fakeroot else []),
-                "--containall",
-                "--pid",
-                *scratch_args,
-                *bind_mounts,
+                *self._singularity_exec_args(),
                 str(self._sif_path),
-                *bootstrap_cmd,
+                *self._bootstrap_cmd(["--port", str(self._server_port)]),
             ]
 
             self.logger.info(
@@ -610,12 +786,12 @@ class SingularityEnvironment(BaseEnvironment):
             self._stream_task = asyncio.create_task(self._stream_server_output())
 
             # Wait for server to be ready
-            self._http_client = httpx.AsyncClient(timeout=30.0)
+            self._http_client = httpx.AsyncClient(base_url=f"http://localhost:{self._server_port}", timeout=30.0)
             server_ready = False
 
             for i in range(60):  # 60 second timeout for server startup
                 try:
-                    response = await self._http_client.get(f"http://localhost:{self._server_port}/health")
+                    response = await self._http_client.get("/health")
                     if response.status_code == 200:
                         # IMPORTANT: Verify OUR server is still alive before declaring ready.
                         # Another concurrent trial may have grabbed this port and responded
@@ -631,10 +807,7 @@ class SingularityEnvironment(BaseEnvironment):
                                 f"port {self._server_port} collision with another trial"
                             )
                             break  # Will trigger retry with new port
-                        self.logger.info("Singularity FastAPI server is ready")
-                        # Start memory watchdog now that server is ready
-                        self._protected_pids = _process_tree(self._server_process.pid)
-                        self._memory_watchdog_task = asyncio.create_task(self._memory_watchdog())
+                        self._on_server_ready()
                         server_ready = True
                         break
                 except httpx.RequestError:
@@ -665,6 +838,200 @@ class SingularityEnvironment(BaseEnvironment):
         raise last_error or RuntimeError(
             f"Failed to start Singularity FastAPI server after {max_port_retries} port attempts"
         )
+
+    async def _start_isolated_server(self) -> None:
+        """[CUSTOM] Start the server in a container with its own network namespace.
+
+        - `--net --network none`: the container has only loopback. The ports a task opens
+          collide with no other trial (150 tasks use fixed ports; GRPO runs the samples of a
+          task at the same time), and no other container can reach them.
+        - Exec channel: the host creates the server's listening unix socket in a 0700
+          directory that is not mounted in the container, and passes it as an inherited fd
+          (`--fd`). It is in no filesystem the agent sees: the agent cannot remove it, other
+          trials cannot reach it (on the shared network they could POST /exec to any trial's
+          127.0.0.1 port), and only this user's host processes can connect. pass_fds makes
+          the fd inheritable in this child only; bootstrap.sh closes it for setup.sh.
+        - Proxy: _ProxyForwarder relays a unix socket, bound read-only at
+          _CONTAINER_NET_DIR, to the real proxy; the server relays
+          127.0.0.1:_PROXY_FORWARDER_PORT to it, and the container's proxy variables point
+          there. Without a proxy, or with allow_internet=false, there is no way out at all.
+        - /etc/hosts is generated (_hosts_file): `localhost` used to be resolved by the
+          cluster DNS, which the container cannot reach any more.
+
+        Raises:
+            ValueError: if the exec socket path would be too long (singularity_socket_dir),
+                or the proxy variables are inconsistent (see _host_proxy).
+            RuntimeError: if the server dies or is not ready within 60 seconds.
+        """
+        self._run_dir = Path(tempfile.mkdtemp(prefix="hb-", dir=self._socket_base))  # mode 0700
+        exec_socket = self._run_dir / "exec.sock"
+        if len(str(exec_socket)) > _MAX_UNIX_SOCKET_PATH:
+            raise ValueError(
+                f"Unix socket path {exec_socket} is longer than {_MAX_UNIX_SOCKET_PATH} bytes: "
+                "set singularity_socket_dir to a shorter directory"
+            )
+        hosts_file = self._run_dir / "hosts"
+        hosts_file.write_text(_hosts_file(socket.gethostname()))
+        binds = ["-B", f"{hosts_file}:/etc/hosts:ro"]
+
+        # The container gets the forwarder's address instead of the real proxy's.
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if not (k.startswith("SINGULARITYENV_") and k.removeprefix("SINGULARITYENV_") in _PROXY_ENV_VARS)
+        }
+        server_args: list[str] = []
+        proxy = _host_proxy(os.environ) if self.task_env_config.allow_internet else None
+        if proxy is not None:
+            net_dir = self._run_dir / "net"
+            net_dir.mkdir(mode=0o755)
+            self._proxy_forwarder = _ProxyForwarder(net_dir / "proxy.sock", proxy.hostname, proxy.port)
+            await self._proxy_forwarder.start()
+            binds += ["-B", f"{net_dir}:{_CONTAINER_NET_DIR}:ro"]
+            env.update(_isolated_proxy_env(proxy))
+            proxy_forward = f"{_PROXY_FORWARDER_PORT}:{_CONTAINER_NET_DIR}/proxy.sock"
+            env["SINGULARITYENV_HARBOR_PROXY_FORWARD"] = proxy_forward
+            server_args += ["--proxy-forward", proxy_forward]
+        elif self.task_env_config.allow_internet:
+            self.logger.warning("No proxy in SINGULARITYENV_HTTP(S)_PROXY: the container has no internet access")
+
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            listener.bind(str(exec_socket))
+            listener.listen(128)
+            fd = listener.fileno()
+            env["SINGULARITYENV_HARBOR_EXEC_FD"] = str(fd)
+            cmd = [
+                "singularity",
+                "exec",
+                *self._singularity_exec_args(),
+                "--net",
+                "--network",
+                "none",
+                *binds,
+                str(self._sif_path),
+                *self._bootstrap_cmd(["--fd", str(fd), *server_args]),
+            ]
+            self.logger.info("Starting network-isolated Singularity container")
+            # New session: see _start_server.
+            self._server_process = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                start_new_session=True,
+                pass_fds=(fd,),
+                env=env,
+            )
+        finally:
+            # The container holds the socket from here on: when it exits, connecting fails at once.
+            listener.close()
+
+        self._stream_task = asyncio.create_task(self._stream_server_output())
+        self._http_client = httpx.AsyncClient(
+            transport=httpx.AsyncHTTPTransport(uds=str(exec_socket)), base_url="http://harbor", timeout=30.0
+        )
+        # The socket accepts connections before the server runs (setup.sh comes first): a
+        # health check waits in the backlog until the server serves it, or times out.
+        deadline = asyncio.get_running_loop().time() + 60
+        while asyncio.get_running_loop().time() < deadline:
+            try:
+                if (await self._http_client.get("/health", timeout=5.0)).status_code == 200:
+                    self._on_server_ready()
+                    return
+            except httpx.RequestError:
+                pass
+            if self._server_process.returncode is not None:
+                await self._stream_task
+                raise RuntimeError("Server process died before becoming ready. Check trial.log for server output.")
+            await asyncio.sleep(0.5)
+        raise RuntimeError("Singularity FastAPI server not ready after 60 seconds")
+
+    def _on_server_ready(self) -> None:
+        """Log readiness and start the memory watchdog, protecting the processes running now."""
+        self.logger.info("Singularity FastAPI server is ready")
+        # Start memory watchdog now that server is ready
+        self._protected_pids = _process_tree(self._server_process.pid)
+        self._memory_watchdog_task = asyncio.create_task(self._memory_watchdog())
+
+    def _singularity_exec_args(self) -> list[str]:
+        """Options of `singularity exec` common to both server modes; makes a new scratch dir.
+
+        Note: --memory and --cpus flags are NOT used because they require cgroups support
+        (systemd running as init), which is typically not available on HPC clusters.
+        Resource limits should be enforced at the SLURM level instead (via --mem,
+        --cpus-per-task in sbatch/srun).
+
+        Returns:
+            The options between `singularity exec` and the image: mounts, --writable-tmpfs,
+            --containall, --pid, scratch directories and bind mounts.
+        """
+        # Mount task environment/files so setup.sh can run before server (e.g. install Python/uvicorn)
+        env_files_dir = self.environment_dir / "files"
+        bind_mounts = [
+            "-B",
+            f"{self._staging_dir}:/staging",
+            "-B",
+            f"{self.trial_paths.verifier_dir}:{EnvironmentPaths.verifier_dir}",
+            "-B",
+            f"{self.trial_paths.agent_dir}:{EnvironmentPaths.agent_dir}",
+        ]
+        if env_files_dir.exists():
+            bind_mounts.extend(["-B", f"{env_files_dir}:/staging/env_files:ro"])
+        # --no-mount: default home,tmp,bind-paths so host $HOME is not mounted
+        # (avoid altering host .bashrc/.bash_profile). Override via
+        # harbor_environment_kwargs singularity_no_mount (use "" to allow all mounts).
+        no_mount_args: list[str] = []
+        singularity_no_mount = self._singularity_no_mount
+        if singularity_no_mount is None:
+            singularity_no_mount = "home,tmp,bind-paths"
+        if singularity_no_mount:
+            for part in singularity_no_mount.split(","):
+                part = part.strip()
+                if part:
+                    no_mount_args.extend(["--no-mount", part])
+        # [CUSTOM] Fresh host-side scratch for /tmp and $HOME (see singularity_scratch_dir in
+        # the class docstring). Recreated on every attempt so a retry never sees what a
+        # failed attempt wrote. Inside the container $HOME is the user's passwd home
+        # (/root under --fakeroot); --scratch puts an empty directory over that path, the
+        # host home itself is never mounted.
+        self._remove_scratch_dir()
+        self._scratch_dir = Path(tempfile.mkdtemp(prefix="singularity_scratch_", dir=self._scratch_base))
+        container_home = "/root" if self._fakeroot else pwd.getpwuid(os.getuid()).pw_dir
+        scratch_args = ["-W", str(self._scratch_dir), "--scratch", "/tmp", "--scratch", container_home]
+        return [
+            *no_mount_args,
+            "--pwd",
+            self._workdir,
+            "--writable-tmpfs",
+            *(["--fakeroot"] if self._fakeroot else []),
+            "--containall",
+            "--pid",
+            *scratch_args,
+            *bind_mounts,
+        ]
+
+    def _bootstrap_cmd(self, server_args: list[str]) -> list[str]:
+        """Build the container command: bootstrap.sh, then the server.
+
+        Args:
+            server_args: How the server listens (`--port N` or `--fd N`, plus
+                `--proxy-forward`); `--workdir` is added here.
+
+        Returns:
+            The command and its arguments, to follow the image path.
+        """
+        # Use exec + wrapper so /app exists before runtime chdir to image WORKDIR (R2E-Gym has no /app)
+        return [
+            "bash",
+            "-c",
+            'exec /staging/bootstrap.sh "$@"',
+            "bash",
+            self._workdir,
+            "/staging/_hbexec.py",
+            *server_args,
+            "--workdir",
+            self._workdir,
+        ]
 
     def _remove_scratch_dir(self) -> None:
         """[CUSTOM] Delete this container's scratch directory (its /tmp and $HOME)."""
@@ -884,6 +1251,14 @@ class SingularityEnvironment(BaseEnvironment):
             except Exception:
                 pass
 
+        # [CUSTOM] Network isolation: stop relaying the proxy, remove the sockets and /etc/hosts.
+        if self._proxy_forwarder is not None:
+            await self._proxy_forwarder.close()
+            self._proxy_forwarder = None
+        if self._run_dir is not None:
+            shutil.rmtree(self._run_dir, ignore_errors=True)
+            self._run_dir = None
+
         # Cancel stream task if running
         if hasattr(self, "_stream_task") and self._stream_task:
             self._stream_task.cancel()
@@ -919,7 +1294,7 @@ class SingularityEnvironment(BaseEnvironment):
         timeout_sec: int | None = None,
     ) -> ExecResult:
         """Execute a command in the Singularity container via HTTP."""
-        if not self._http_client or not self._server_port:
+        if not self._http_client:
             raise RuntimeError("Singularity environment not started")
 
         # Check if memory watchdog already killed the container
@@ -935,7 +1310,7 @@ class SingularityEnvironment(BaseEnvironment):
             http_timeout = (timeout_sec + 10) if timeout_sec else _DEFAULT_HTTP_TIMEOUT
 
             response = await self._http_client.post(
-                f"http://localhost:{self._server_port}/exec",
+                "/exec",  # relative to the client's base_url (TCP port or unix socket)
                 json={
                     "command": command,
                     "cwd": cwd,

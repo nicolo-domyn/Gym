@@ -62,6 +62,39 @@ Common `harbor_environment_kwargs` for this environment:
 - `singularity_scratch_dir`: host directory under which each container gets a fresh
   scratch directory for its `/tmp` and `$HOME` (default: `$TMPDIR` or `/tmp`), removed
   when the container stops.
+- `singularity_network_isolation`: run each container in its own network namespace
+  (default `true`, see "Container network" below).
+- `singularity_socket_dir`: host directory for the per-container unix sockets of network
+  isolation (default `/tmp`; socket paths are limited to ~107 bytes).
+
+#### Container network
+
+With `singularity_network_isolation: true` each container runs with
+`--net --network none`: its only interface is loopback. This has three effects:
+- the ports a task opens cannot collide with other trials, which matters because many
+  tasks use fixed ports and the samples of one task run at the same time;
+- no other container can reach those ports;
+- there is no direct access to cluster or node addresses.
+
+- **Exec channel.** The host creates the exec server's listening unix socket in a `0700`
+  directory under `singularity_socket_dir`, which is not mounted in the container. It
+  passes the socket to the container as an inherited file descriptor (`server.py --fd`).
+  The agent cannot see or remove it, and other trials cannot connect to it. On the shared
+  network, by contrast, any process on the node could `POST /exec` to any trial's
+  `127.0.0.1` port.
+- **Proxy.** The only way out. The host relays a unix socket to the real proxy (taken from
+  the `SINGULARITYENV_HTTP(S)_PROXY` variables that `app.py` sets). The socket is bound
+  read-only at `/.hbnet` in the container. The exec server relays `127.0.0.1:39128` to it
+  in a thread of its own, and the container's proxy variables point there. A temporary
+  forwarder covers the task's `setup.sh`, which runs before the server. With no proxy, or
+  with `allow_internet = false` in the task, the container has no way out.
+- **`/etc/hosts`.** Generated and bound read-only. It maps `localhost` and the node's
+  hostname to loopback, because the images' file is empty and `localhost` used to be
+  resolved by the cluster DNS.
+
+The proxy should refuse non-public destinations (squidward `DENY_NON_PUBLIC_DST=true`):
+otherwise cluster services on ports 80/443 stay reachable through it. With `false` the
+container shares the host network and the exec server listens on a TCP port, as before.
 
 Singularity does not enforce cgroups-based memory limits on most HPC clusters (no
 systemd init). The environment runs a userspace memory watchdog that monitors PSS

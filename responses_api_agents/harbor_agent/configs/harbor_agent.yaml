@@ -77,6 +77,11 @@ harbor_agent:
         # [CUSTOM] This cluster has no unprivileged user namespaces, so we cannot use
         # --fakeroot
         singularity_fakeroot: false
+        # [CUSTOM] Each container in its own network namespace (--net --network none): task
+        # ports cannot collide between trials, no container can reach another trial's exec
+        # server, and the only way out is the proxy (relayed through unix sockets). false
+        # restores the shared host network. See the README, "Container network".
+        singularity_network_isolation: true
 
       # Model routing: points agent LLM calls at the NeMo Gym model server alias.
       model_server:
