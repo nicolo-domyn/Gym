@@ -14,6 +14,7 @@
 # limitations under the License.
 import json
 import math
+from typing import Optional
 from unittest.mock import MagicMock
 
 from pytest import approx, fixture, raises
@@ -35,9 +36,16 @@ from resources_servers.math_advanced_calculations.app import (
 )
 
 
-def _make_verify_request(predicted_solutions: list, ground_truth_expression: str) -> MultiVerseMathHardVerifyRequest:
+def _make_verify_request(
+    predicted_solutions: list, ground_truth_expression: str, final_answer_text: Optional[str] = None
+) -> MultiVerseMathHardVerifyRequest:
     """Build a MultiVerseMathHardVerifyRequest whose response.output has one
-    function_call_output per predicted solution, mirroring test_verify's existing shape.
+    function_call_output per predicted solution, mirroring test_verify's existing shape,
+    plus a final assistant message stating the answer (reward now also checks
+    response.output_text -- see app.py's [CUSTOM-MATHCALC-FINAL-ANSWER]). Defaults to
+    stating the last predicted solution, matching the realistic case of a model that
+    restates its last tool result as its answer; pass final_answer_text explicitly to
+    test a model whose final answer diverges from its own tool outputs.
     """
     output = []
     for i, solution in enumerate(predicted_solutions):
@@ -48,6 +56,18 @@ def _make_verify_request(predicted_solutions: list, ground_truth_expression: str
                 "output": json.dumps({"solution": solution}),
             }
         )
+
+    if final_answer_text is None:
+        final_answer_text = str(predicted_solutions[-1]) if predicted_solutions else ""
+    output.append(
+        {
+            "id": "msg_1",
+            "content": [{"annotations": [], "text": final_answer_text, "type": "output_text"}],
+            "role": "assistant",
+            "status": "completed",
+            "type": "message",
+        }
+    )
 
     response = NeMoGymResponse(
         **{
@@ -437,6 +457,31 @@ class TestApp:
 
         assert response.reward == 1.0
 
+    async def test_verify_scores_zero_when_final_answer_contradicts_tool_output(
+        self, config: MultiVerseMathHardResourcesServerConfig
+    ) -> None:
+        """[CUSTOM-MATHCALC-FINAL-ANSWER] regression test for the exact case in the audit:
+        the model calls add(a=0, b=9), sees the correct altered-semantics tool result (10.2),
+        but then "corrects" it back to real-math in its own final answer (9.0) instead of
+        restating what the tool actually returned. Before this fix, reward was 1.0 because
+        the ground-truth value (10.2) was still sitting in the tool_call_output list,
+        regardless of what the model's own stated answer said; now it must be 0.0.
+        """
+        resources_server = self.init_server(config)
+
+        altered_value = 10.2  # add(a=0, b=9) under this benchmark's altered semantics
+        real_math_value = 9.0  # what a model "correcting" the tool back to real math would say
+
+        verify_request = _make_verify_request(
+            predicted_solutions=[altered_value],
+            ground_truth_expression="add(a=0.0, b=9.0)",
+            final_answer_text=f"The answer is {real_math_value}.",
+        )
+
+        response = await resources_server.verify(verify_request)
+
+        assert response.reward == 0.0
+
     async def test_verify_tolerates_float_noise(self, config: MultiVerseMathHardResourcesServerConfig) -> None:
         """A predicted value differing only by float64-level noise (not a real answer
         difference) must still pass -- this is exactly what the tight math.isclose
@@ -543,6 +588,211 @@ class TestApp:
         verify_request = _make_verify_request(
             predicted_solutions=[1.0],
             ground_truth_expression="power(a=subtract(a=1.0, b=1.0), b=0.5)",
+        )
+
+        response = await resources_server.verify(verify_request)
+
+        assert response.reward == 0.0
+
+    async def test_verify_accepts_unicode_minus_in_final_answer(
+        self, config: MultiVerseMathHardResourcesServerConfig
+    ) -> None:
+        """[CUSTOM-MATHCALC-FINAL-ANSWER-NORMALIZE] A model writing its answer with a
+        Unicode minus/dash variant (U+2212, U+2011, ...) instead of ASCII '-' must still
+        match -- the external review found 92/200 of a naive fix's flips were this.
+        """
+        resources_server = self.init_server(config)
+
+        # A literal negative number isn't expressible in the restricted AST grammar (a unary
+        # minus parses as a disallowed UnaryOp node -- see the power()/log() domain-error
+        # tests above for the same constraint), so get a negative value via subtract().
+        true_value = 1.0 - 10.0 - 3.0  # subtract(a=1.0, b=10.0) = -12.0
+
+        verify_request = _make_verify_request(
+            predicted_solutions=[true_value],
+            ground_truth_expression="subtract(a=1.0, b=10.0)",
+            final_answer_text=f"The answer is −{abs(true_value)}.",  # U+2212 MINUS SIGN
+        )
+
+        response = await resources_server.verify(verify_request)
+
+        assert response.reward == 1.0
+
+    async def test_verify_accepts_thousands_separator_in_final_answer(
+        self, config: MultiVerseMathHardResourcesServerConfig
+    ) -> None:
+        """A model writing "1,679,616.0" instead of "1679616.0" must still match -- 17/200
+        of the naive fix's flips were this.
+        """
+        resources_server = self.init_server(config)
+
+        true_value = 1679616.0  # picked to need two comma groups when formatted
+
+        verify_request = _make_verify_request(
+            predicted_solutions=[true_value],
+            ground_truth_expression="return_constant(a=1679616.0)",
+            final_answer_text="The answer is 1,679,616.0.",
+        )
+
+        response = await resources_server.verify(verify_request)
+
+        assert response.reward == 1.0
+
+    async def test_verify_accepts_visibly_rounded_final_answer(
+        self, config: MultiVerseMathHardResourcesServerConfig
+    ) -> None:
+        """A final answer written with fewer decimals than the true value, consistent with
+        correct rounding at that precision, must still match (e.g. "0.14112" against
+        0.141124...).
+        """
+        resources_server = self.init_server(config)
+
+        log_value = math.log(7.0, abs(4.0 + 1.5))  # true log(a=7.0, base=4.0)
+        rounded_str = f"{log_value:.5f}"
+        assert rounded_str != str(log_value), "fixture must actually exercise rounding"
+
+        verify_request = _make_verify_request(
+            predicted_solutions=[log_value],
+            ground_truth_expression="log(a=7.0, base=4.0)",
+            final_answer_text=f"The answer is {rounded_str}.",
+        )
+
+        response = await resources_server.verify(verify_request)
+
+        assert response.reward == 1.0
+
+    async def test_verify_rejects_coarsely_rounded_wrong_answer(
+        self, config: MultiVerseMathHardResourcesServerConfig
+    ) -> None:
+        """The rounding leniency must not widen into a free pass: a 0/1-decimal answer close
+        to, but not a rounding of, the true value must still score 0 (guards the
+        _ROUNDED_ANSWER_MIN_DECIMALS floor).
+        """
+        resources_server = self.init_server(config)
+
+        true_value = 1.1 * 5.0 * 7.0  # multiply(a=5.0, b=7.0) = 38.5
+        wrong_but_close = true_value + 0.4  # within +/-0.5 of true_value at 0 decimals
+
+        verify_request = _make_verify_request(
+            predicted_solutions=[true_value],
+            ground_truth_expression="multiply(a=5.0, b=7.0)",
+            final_answer_text=f"The answer is {round(wrong_but_close)}.",
+        )
+
+        response = await resources_server.verify(verify_request)
+
+        assert response.reward == 0.0
+
+    async def test_verify_ignores_value_stated_only_in_intermediate_message(
+        self, config: MultiVerseMathHardResourcesServerConfig
+    ) -> None:
+        """[CUSTOM-MATHCALC-FINAL-ANSWER-NORMALIZE] Only the LAST assistant message counts
+        as the final answer. A ground-truth value mentioned only in an earlier message (the
+        model flagging the tool's own output, then moving on) must not count -- this was the
+        exact mechanism by which a naive `response.output_text` concatenation let a wrong
+        final answer still pass.
+        """
+        resources_server = self.init_server(config)
+
+        altered_value = 10.2  # add(a=0, b=9) under this benchmark's altered semantics
+
+        output = [
+            {
+                "type": "function_call_output",
+                "call_id": "call_0",
+                "output": json.dumps({"solution": altered_value}),
+            },
+            {
+                "id": "msg_1",
+                "content": [
+                    {
+                        "annotations": [],
+                        "text": f"The tool returned {altered_value}, which looks wrong.",
+                        "type": "output_text",
+                    }
+                ],
+                "role": "assistant",
+                "status": "completed",
+                "type": "message",
+            },
+            {
+                "id": "msg_2",
+                "content": [
+                    {"annotations": [], "text": "So the real answer is 9.0.", "type": "output_text"}
+                ],
+                "role": "assistant",
+                "status": "completed",
+                "type": "message",
+            },
+        ]
+        response_obj = NeMoGymResponse(
+            **{
+                "id": "resp_1",
+                "created_at": 1.0,
+                "model": "gpt-4.1-2025-04-14",
+                "object": "response",
+                "output": output,
+                "parallel_tool_calls": True,
+                "temperature": 1.0,
+                "tool_choice": "auto",
+                "tools": [],
+            }
+        )
+        verify_request = MultiVerseMathHardVerifyRequest(
+            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(
+                input=[{"role": "user", "content": "solve"}],
+            ),
+            response=response_obj,
+            ground_truth_expression="add(a=0.0, b=9.0)",
+            id=1,
+            depth=1,
+            breadth="1",
+        )
+
+        response = await resources_server.verify(verify_request)
+
+        assert response.reward == 0.0
+
+    async def test_verify_scores_zero_when_no_final_message(
+        self, config: MultiVerseMathHardResourcesServerConfig
+    ) -> None:
+        """A rollout with tool calls but no final assistant message at all (e.g. the agent
+        hit a turn/token cap mid-trajectory) must score 0 -- there is no final answer to
+        check, and the pre-existing tool-output-only match must not be enough on its own.
+        """
+        resources_server = self.init_server(config)
+
+        true_value = 1.1 * 5.0 * 7.0  # multiply(a=5.0, b=7.0) = 38.5
+
+        output = [
+            {
+                "type": "function_call_output",
+                "call_id": "call_0",
+                "output": json.dumps({"solution": true_value}),
+            },
+        ]
+        response_obj = NeMoGymResponse(
+            **{
+                "id": "resp_1",
+                "created_at": 1.0,
+                "model": "gpt-4.1-2025-04-14",
+                "object": "response",
+                "output": output,
+                "parallel_tool_calls": True,
+                "temperature": 1.0,
+                "tool_choice": "auto",
+                "tools": [],
+            }
+        )
+        verify_request = MultiVerseMathHardVerifyRequest(
+            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(
+                input=[{"role": "user", "content": "solve"}],
+            ),
+            response=response_obj,
+            ground_truth_expression="multiply(a=5.0, b=7.0)",
+            id=1,
+            depth=1,
+            breadth="1",
         )
 
         response = await resources_server.verify(verify_request)

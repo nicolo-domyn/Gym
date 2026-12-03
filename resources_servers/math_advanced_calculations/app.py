@@ -16,6 +16,7 @@ import ast
 import json
 import logging
 import math
+import re
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException
@@ -118,6 +119,80 @@ _ALLOWED_FUNCTIONS = frozenset(
 )
 _GROUND_TRUTH_RTOL = 1e-9
 _GROUND_TRUTH_ATOL = 1e-9
+
+_NUMBER_PATTERN = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?")
+
+# [CUSTOM-MATHCALC-FINAL-ANSWER-NORMALIZE 2026-12-01] External review on the final
+# answer contains false negatives. Fixed via _final_message_text below and the following
+# three regexes.
+#
+# Unicode hyphen/dash/minus variants (U+2010 hyphen through U+2015 horizontal bar, and
+# the dedicated minus sign U+2212) that a model may write instead of ASCII '-'. Safe to
+# normalize globally: _NUMBER_PATTERN only treats '-' as a sign when it immediately
+# precedes a digit, exactly as it already does for a literal ASCII '-'.
+_UNICODE_DASH_PATTERN = re.compile("[‐-―−]")
+
+# Digit-group (thousands) separators -- ',' and the Unicode space variants used for this
+# (U+00A0 no-break space, U+2009 thin space, U+202F narrow no-break space) -- stripped
+# only when they sit strictly between a preceding digit and a following run of exactly
+# three digits that itself ends the number (next char is non-digit or end of string).
+# This turns "1,679,616.0" into "1679616.0" while leaving a separator between two
+# independent numbers in running text, e.g. "the tool returned 5, 679616 was the real
+# answer".
+_THOUSANDS_SEPARATOR_PATTERN = re.compile(r"(?<=\d)[,\xa0  ](?=\d{3}(?:\D|$))")
+
+# Minimum decimal digits a stated number must show before it is eligible for the
+# rounding leniency in _final_answer_matches.
+_ROUNDED_ANSWER_MIN_DECIMALS = 2
+
+
+def _final_message_text(output: list) -> str:
+    """Text of the last assistant message in a Responses API `output` list (not the whole
+    trajectory, unlike `response.output_text`). Returns "" if there's no message at all.
+    """
+    for item in reversed(output):
+        if getattr(item, "type", None) != "message":
+            continue
+        return "".join(
+            part.text for part in (item.content or []) if getattr(part, "type", None) == "output_text"
+        )
+    return ""
+
+
+def _normalize_number_text(text: str) -> str:
+    """Normalize a model's final-answer text before number extraction (Unicode dashes,
+    digit-group separators -- see the pattern comments above for the exact rules).
+    """
+    text = _UNICODE_DASH_PATTERN.sub("-", text)
+    text = _THOUSANDS_SEPARATOR_PATTERN.sub("", text)
+    return text
+
+
+def _extract_numbers_with_decimals(text: str) -> list[tuple[float, int]]:
+    """Extract every number in `text` together with how many decimal digits it was written with."""
+    numbers = []
+    for raw in _NUMBER_PATTERN.findall(text):
+        mantissa = raw.lower().split("e")[0]
+        decimals = len(mantissa.split(".")[1]) if "." in mantissa else 0
+        numbers.append((float(raw), decimals))
+    return numbers
+
+
+def _final_answer_matches(numbers_with_decimals: list[tuple[float, int]], gt: float) -> bool:
+    """True if `gt` appears among the numbers found in the model's final answer.
+
+    Beyond an exact match, also accepts a visibly rounded answer: a number shown with at
+    least _ROUNDED_ANSWER_MIN_DECIMALS decimals that's within half a unit of its own last
+    digit of `gt` (e.g. "0.14112" for a true value of 0.141124...).
+    """
+    for value, decimals in numbers_with_decimals:
+        if math.isclose(value, gt, rel_tol=_GROUND_TRUTH_RTOL, abs_tol=_GROUND_TRUTH_ATOL):
+            return True
+        if decimals >= _ROUNDED_ANSWER_MIN_DECIMALS:
+            half_ulp = 0.5 * 10 ** (-decimals)
+            if abs(value - gt) <= half_ulp + _GROUND_TRUTH_ATOL:
+                return True
+    return False
 
 
 class GroundTruthExpressionError(ValueError):
@@ -250,12 +325,33 @@ class MultiVerseMathHardResourcesServer(SimpleResourcesServer):
             )
             return MultiVerseMathHardVerifyResponse(**body.model_dump(), reward=0.0)
 
+        # [CUSTOM-MATHCALC-FINAL-ANSWER 2026-11-27] Previously, reward only checked that each
+        # ground-truth value appeared SOMEWHERE among the raw tool_call_output values --
+        # never the model's own final answer. A model could call a tool, see the (correctly
+        # altered-semantics) result, then "correct" it back to real-math in its final message
+        # and still score reward=1, since the real tool output value was still sitting in the
+        # trajectory somewhere. Confirmed in the audit: add(0, 9) returns 10.2 under this
+        # benchmark's altered semantics; a rollout that calls it, then answers "9.0" (real
+        # math, ignoring the altered tool), still passed. Now additionally require each
+        # ground-truth value to appear in the model's own final answer -- this is a strict
+        # tightening (can only turn a reward=1 into reward=0, never the reverse), so it does
+        # not introduce new false positives relative to before.
+        #
+        # [CUSTOM-MATHCALC-FINAL-ANSWER-NORMALIZE 2026-12-01] Use only the last message
+        # (_final_message_text), not the whole trajectory, and normalize/accept rounding
+        # (see the comment block above _UNICODE_DASH_PATTERN).
+        final_answer_numbers = _extract_numbers_with_decimals(
+            _normalize_number_text(_final_message_text(response))
+        )
+
         reward = 1.0
         for gt in ground_truth_values:
-            if not any(
+            in_tool_outputs = any(
                 p is not None and math.isclose(p, gt, rel_tol=_GROUND_TRUTH_RTOL, abs_tol=_GROUND_TRUTH_ATOL)
                 for p in predicted_tool_call_output
-            ):
+            )
+            in_final_answer = _final_answer_matches(final_answer_numbers, gt)
+            if not (in_tool_outputs and in_final_answer):
                 reward = 0.0
                 break
 
