@@ -22,6 +22,8 @@ from responses_api_agents.swe_agents.swesmith_eval_driver import (
     _DURATION_SUFFIX_RE,
     _append_test_runner_flag,
     _is_jest_or_vitest_profile,
+    _jest_names_need_verbose_flag,
+    _vitest_names_need_reporter_flag,
 )
 
 
@@ -104,3 +106,46 @@ class TestAppendTestRunnerFlag:
     def test_already_has_dashdash_not_duplicated(self) -> None:
         cmd = "npm run test:vitest -- --coverage"
         assert _append_test_runner_flag(cmd, "--reporter=verbose") == f"{cmd} --reporter=verbose"
+
+    def test_npm_test_gets_dashdash_separator(self) -> None:
+        # [CUSTOM-SWESMITH-TS-NPM-DASHDASH] `npm test` (not `npm run <script>`) has the same
+        # arg-swallowing problem -- confirmed via a real argv probe on the Homebridge image.
+        assert _append_test_runner_flag("npm test", "--verbose") == "npm test -- --verbose"
+
+    def test_npm_t_alias_gets_dashdash_separator(self) -> None:
+        assert _append_test_runner_flag("npm t", "--verbose") == "npm t -- --verbose"
+
+
+class TestConditionalReporterFlag:
+    """[CUSTOM-SWESMITH-TS-CONDITIONAL-REPORTER] Whether to add the flag at all depends on the
+    instance's own expected-name shape, not just the test runner."""
+
+    def test_vitest_file_level_names_do_not_need_flag(self) -> None:
+        # Real shape confirmed on fabric.js: "unit-node  src/canvas/Canvas.spec.ts".
+        instance = {"FAIL_TO_PASS": ["unit-node  src/canvas/Canvas.spec.ts"], "PASS_TO_PASS": []}
+        assert _vitest_names_need_reporter_flag(instance) is False
+
+    def test_vitest_per_test_names_need_flag(self) -> None:
+        instance = {"FAIL_TO_PASS": ["src/canvas/Canvas.spec.ts > StaticCanvas > toBlob"], "PASS_TO_PASS": []}
+        assert _vitest_names_need_reporter_flag(instance) is True
+
+    def test_vitest_empty_names_do_not_need_flag(self) -> None:
+        assert _vitest_names_need_reporter_flag({"FAIL_TO_PASS": [], "PASS_TO_PASS": []}) is False
+
+    def test_jest_genuine_per_test_names_need_flag(self) -> None:
+        # Real shape confirmed on reactjs/react-transition-group (49 rows, the profile that
+        # originally motivated adding --verbose).
+        instance = {
+            "FAIL_TO_PASS": ["should use `React.findDOMNode` when `nodeRef` is not provided"],
+            "PASS_TO_PASS": [],
+        }
+        assert _jest_names_need_verbose_flag(instance) is True
+
+    def test_jest_suite_level_names_do_not_need_flag(self) -> None:
+        # Real shape confirmed on Homebridge: no jest log parser has ever produced this format.
+        instance = {"FAIL_TO_PASS": ["suite::src/pluginManager.spec.ts"], "PASS_TO_PASS": []}
+        assert _jest_names_need_verbose_flag(instance) is False
+
+    def test_jest_synthetic_summary_names_do_not_need_flag(self) -> None:
+        instance = {"FAIL_TO_PASS": ["jest_summary_3"], "PASS_TO_PASS": []}
+        assert _jest_names_need_verbose_flag(instance) is False

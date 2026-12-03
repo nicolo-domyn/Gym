@@ -862,9 +862,10 @@ class TestSWERebenchDatasetProcessor:
             assert "No test output" in result["owner__repo-1"]["error"]
 
     def test_get_run_command_reads_patch_from_output_for_eval_jsonl(self) -> None:
-        """[CUSTOM-SWEREBENCH-PATCH-FROM-JSONL] Must read the model patch from
-        output_for_eval_mounted_path, not the broken /root/patch.diff bind mount, and record
-        the real git-apply exit code."""
+        """[CUSTOM-SWEREBENCH-PATCH-NO-PYTHON3] Must read the model patch via a plain `cp`
+        from the directory-mounted model_patch_path (/trajectories_mount/patch.diff), not the
+        broken /root/patch.diff single-file bind mount, and not via python3 (some images have
+        no python3 binary at all), while still recording the real git-apply exit code."""
         with tempfile.TemporaryDirectory() as tmpdir:
             instance_dict = {
                 "install_config": {"test_cmd": ["pytest tests/"], "install": ["pip install -e ."]},
@@ -890,9 +891,14 @@ class TestSWERebenchDatasetProcessor:
             assert "git apply --reject --recount --ignore-space-change --whitespace=nowarn /root/patch.diff" not in (
                 result.command
             )
+            # "python3" may still appear in explanatory bash comments (harmless), but must not
+            # be invoked anywhere in the actual script.
+            assert not any(
+                line.split("#", 1)[0].strip().startswith("python3")
+                for line in result.command.splitlines()
+            )
             assert "/tmp/model_patch.diff" in result.command
-            assert str(config.output_for_eval_mounted_path) in result.command
-            assert "model_patch" in result.command
+            assert f"cp {config.base_mounted_dir}/patch.diff /tmp/model_patch.diff" in result.command
             assert "PATCH_APPLY_RC" in result.command
             assert "patch_apply_rc" in result.command
 

@@ -324,6 +324,20 @@ class SWEBenchMetrics(BaseModel):
     agent_error_kind: Optional[str] = None
     agent_timed_out: Optional[bool] = None
     eval_timed_out: Optional[bool] = None
+    # [CUSTOM-SWE-RETRY-SKIP-MASK 2026-12-03] OpenHands' own retry mechanism
+    # (run_infer.py) can find a prior attempt's llm_completions/<instance_id>/*.json
+    # already on disk and skip re-running entirely, returning test_result={"git_patch": "",
+    # "skipped": True, "skip_reason": "completions_exist_no_result"} with history=[]. We
+    # read the real trajectory straight from llm_completions/ (get_openhands_trajectory_
+    # from_completions), independent of history, so this case still looks like a full,
+    # non-empty trajectory with reward 0 -- unless masked via skip_reason below.
+    skip_reason: Optional[str] = None
+    # [CUSTOM-SWESMITH-CPP-REBUILD-INFRA 2026-12-03] See swesmith_eval_driver.py's
+    # _golden_rebuild_also_fails: set (True/False) only for SWE-smith C/C++ rows where a
+    # rebuild failed with the model's patch applied. True means the SAME rebuild also failed
+    # against the golden (bug-patch-only) state, i.e. the failure is an infra problem, not
+    # something the model's patch caused -- masked rather than scored 0.
+    rebuild_infra_suspected: Optional[bool] = None
     # [CUSTOM-SWE-MASK-SAMPLE 2026-11-27] Previously computed as `params.mask_sample`
     # (SWEBenchWrapperInstanceConfig) only -- that field was never part of SWEBenchMetrics
     # or SWEBenchVerifyResponse, so it could never actually reach the HTTP response body;
@@ -746,7 +760,11 @@ class SWESmithDatasetProcessor(BaseDatasetHarnessProcessor):
     # containerm since we already run inside Singularity.
     def setup(self) -> Path:
         eval_harness_repo = "https://github.com/SWE-bench/SWE-smith.git"
-        eval_harness_commit = "HEAD"
+        # [CUSTOM 2026-12-03] Pinned to the commit every rebuild/isinstance fix here was
+        # validated against (was "HEAD"): an un-pinned upstream move could silently change
+        # swesmith/profiles/cpp.py's layout (see _is_native_cpp_or_c_profile in
+        # swesmith_eval_driver.py) or grading behavior without us noticing.
+        eval_harness_commit = "9b74ac08118a85c39c356802f7961893af73e07f"
 
         setup_dir = self.parent_dir / "swe_swesmith_setup"
 
@@ -1119,9 +1137,17 @@ cd {eval_cd_target}
 git reset --hard {base_commit}
 
 # [CUSTOM-SWEREBENCH-PATCH-FROM-JSONL 2026-12-01] Was `git apply /root/patch.diff`, a
-# single-file bind mount that stayed empty inside the container. Read model_patch from output_for_eval_mounted_path instead.
-python3 -c "import json,sys; sys.stdout.write(json.load(open(sys.argv[1]))['model_patch'] or '')" \
-  {self.config.output_for_eval_mounted_path} > /tmp/model_patch.diff
+# single-file bind mount that stayed empty inside the container.
+# [CUSTOM-SWEREBENCH-PATCH-NO-PYTHON3 2026-12-03] The JSONL-read fix above then read
+# model_patch back out via `python3 -c ...`, but some SWE-rebench-V2 images (confirmed:
+# Dart, Julia) have no python3 binary at all, so this line itself died under `set -e`
+# before any test ever ran -- reward 0 for every rollout on those rows, correct patches
+# included. Fix is python-free on both ends: model_patch_path (persistent_dir/"patch.diff")
+# already lives under the SAME directory bind mount as output_for_eval_mounted_path
+# (/trajectories_mount), which -- unlike the single-file /root/patch.diff mount above --
+# reliably reflects host writes made after container start. `cp` it directly; no parsing
+# needed since it's already plain diff text, not JSON.
+cp {self.config.base_mounted_dir}/patch.diff /tmp/model_patch.diff 2>/dev/null || touch /tmp/model_patch.diff
 
 # Apply model patch
 set +e
@@ -1769,6 +1795,8 @@ def _compute_mask_sample(
     eval_timed_out: bool,
     agent_timed_out: bool,
     lost_trajectory: bool,
+    skip_reason: Optional[str] = None,
+    rebuild_infra_suspected: Optional[bool] = None,
 ) -> bool:
     """Decide whether to mask this sample from the GRPO gradient.
 
@@ -1783,6 +1811,23 @@ def _compute_mask_sample(
        openhands_run_time >= swebench_agent_timeout) and not necessarily a context-window/
        max-iteration error either -- any other crash reaches here with reward=0 and zero
        turns, previously scored as a legitimate reward-0 sample instead of excluded.
+    5) [CUSTOM-SWESMITH-CPP-REBUILD-INFRA 2026-12-03] A SWE-smith C/C++ rebuild failed both
+       with and without the model's patch -- an infra problem (e.g. a reconfigure needing the
+       network, a transient rebuild timeout), not something the model did wrong. See
+       swesmith_eval_driver.py's _golden_rebuild_also_fails.
+    6) [CUSTOM-SWE-RETRY-SKIP-MASK 2026-12-03] OpenHands' own retry mechanism
+       (run_infer.py, ~L1729-1757) can find a prior failed attempt's
+       llm_completions/<instance_id>/*.json already on disk and skip re-running the
+       instance entirely, returning test_result={"git_patch": "", "skipped": True,
+       "skip_reason": "completions_exist_no_result"} and history=[]. We read the real
+       trajectory straight from llm_completions/ (get_openhands_trajectory_from_completions),
+       independent of history/git_patch, so this case is NOT caught by lost_trajectory
+       (output_items is non-empty) -- confirmed on oasis-open__cti-pattern-validator-79
+       (584.7s of real agent work) and scala-steward-org__scala-steward-3488 (805.4s),
+       both previously scored mask_sample=False, reward=0 despite real agent work. Checking
+       the exact marker (rather than "patch is empty") deliberately avoids masking a model
+       that legitimately produces an empty patch for other reasons (e.g. correctly deciding
+       no change is needed).
 
     Extracted as a standalone, fixture-free function so it's directly unit-testable --
     _inner_responses itself needs a real Ray remote call, apptainer command, and OpenHands
@@ -1793,6 +1838,8 @@ def _compute_mask_sample(
         or eval_timed_out
         or agent_timed_out
         or lost_trajectory
+        or bool(rebuild_infra_suspected)
+        or skip_reason == "completions_exist_no_result"
     )
 
 
@@ -2038,6 +2085,7 @@ class RunOpenHandsAgent(BaseModel):
             out_dict = json.loads(f.read().strip())
 
         metrics.agent_error_kind = _classify_agent_error(out_dict.get("error"))
+        metrics.skip_reason = out_dict["test_result"].get("skip_reason")
 
         patch = out_dict["test_result"]["git_patch"] or None
         patch = patch + "\n" if patch and not patch.endswith("\n") else patch
@@ -2751,11 +2799,15 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
             mount_args.append(f"--mount type=bind,src={rebench_setup_dir},dst=/swe_rebench_setup,ro")
 
             test_patch_path = params.persistent_dir / "test_patch.diff"
-            # model_patch_path placeholder needed: eval container starts before agent writes the patch
+            # model_patch_path placeholder needed: eval container starts before agent writes the patch.
+            # [CUSTOM-SWEREBENCH-PATCH-NO-PYTHON3 2026-12-03] No longer separately bind-mounted
+            # at /root/patch.diff -- that single-file mount is what stayed empty inside the
+            # container (see get_run_command's comment). model_patch_path already lives under
+            # persistent_dir, which is covered by the directory mount at /trajectories_mount
+            # below, so the eval script reads it from there directly.
             if not params.model_patch_path.exists():
                 params.model_patch_path.write_text("")
             mount_args.append(f"--mount type=bind,src={test_patch_path},dst=/root/test_patch.diff")
-            mount_args.append(f"--mount type=bind,src={params.model_patch_path},dst=/root/patch.diff")
 
             # Mount eval metadata files explicitly (directory bind mounts may not expose subdirs on Lustre)
             eval_meta_dir = params.persistent_dir / "eval_meta"
@@ -2845,6 +2897,14 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
         # mechanism, which only ever restored into $HOME-at-/root.
         if "SWE-smith" in data_point["dataset_name"]:
             env_args += "--env GRADLE_USER_HOME=/root/.gradle "
+            # [CUSTOM-SWESMITH-MAVEN-WRAPPER-HOME 2026-12-03] `./mvnw` (not plain `mvn`) looks
+            # under $MAVEN_USER_HOME (default ~/.m2, which is now the empty per-rollout
+            # /home/agent/.m2 -- see CUSTOM-SWESMITH-HOME-NOT-ROOT) for the Maven distribution
+            # it wants to run itself, and downloads it if not found there -- even though the
+            # image already ships that exact distribution under /root/.m2/wrapper/dists/. Point
+            # it at /root/.m2 so the wrapper finds the baked-in distribution instead of trying
+            # (and, offline/behind a broken proxy leg, failing) to fetch it.
+            env_args += "--env MAVEN_USER_HOME=/root/.m2 "
             maven_opts_props = ["-Dmaven.repo.local=/root/.m2/repository"]
             gradle_opts_props = []
 
@@ -2898,8 +2958,57 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
                     # work through HTTPS at all; confirmed fixed with a real build (apache/dubbo,
                     # dubbo-common, ConfigUtilsTest) against this exact proxy.
                     proxy_props.append("-Djdk.http.auth.tunneling.disabledSchemes=")
+
+                    # [CUSTOM-SWESMITH-MAVEN-RESOLVER-CONCURRENCY 2026-12-03] Root cause of the
+                    # intermittent/all-but-one-fail 407s that survived both fixes above: Maven
+                    # 3.9.x's default ("native") resolver transport downloads the *jar* artifacts
+                    # of a dependency set concurrently (maven-resolver-connector-basic's own
+                    # thread pool, sized to CPU count -- unrelated to reactor `-T` parallelism,
+                    # which only parallelizes across modules and is irrelevant here: this
+                    # reproduces on a trivial single-module project). Reproduced standalone
+                    # outside any container/VM-sidecar (no squidward concurrency limit needed to
+                    # observe it): a plain multi-module-free `mvn test` against this cluster's
+                    # real squidward downloads all *.pom sequentially (fine, each one 200s) but
+                    # then fires ~7 *.jar downloads at once -- of those, only the first to reach
+                    # squidward completes the Basic-auth CONNECT handshake; the rest 407
+                    # (confirmed deterministic across 3/3 fresh-cache runs, not a rare race).
+                    # Forcing `-Daether.connector.basic.threads=1` (maven-resolver's own, documented
+                    # connector-level thread-pool size, found via connector-basic internal string
+                    # table -- NOT a reactor/build flag) serializes those jar downloads onto one
+                    # connection and the identical build goes to a clean BUILD SUCCESS, 0/0 407s
+                    # (confirmed 3/3 fresh-cache runs). This is a squidward/HttpClient5 proxy-auth
+                    # interaction specific to *concurrent* connections, not specific to Maven's
+                    # choice of transport (the earlier wagon-vs-native investigation above is
+                    # unaffected/orthogonal -- native remains the better transport, it just also
+                    # needs its downloader serialized against this proxy).
+                    maven_opts_props.append("-Daether.connector.basic.threads=1")
+
                     maven_opts_props.extend(proxy_props)
                     gradle_opts_props.extend(proxy_props)
+
+                    # [CUSTOM-SWESMITH-MAVEN-RESOLVER-TRANSPORT 2026-12-03, INVESTIGATED, NOT
+                    # APPLIED] Maven 3.9.x's default resolver transport ("native",
+                    # maven-resolver-transport-http) downloads over Apache httpclient5, which has
+                    # well-documented proxy-auth bugs independent of the JDK tunneling property
+                    # above (e.g. apache/maven-resolver#2148/#2149 "Honor system proxy credentials
+                    # in Apache/HTTP transport"; forcing the legacy transport via
+                    # `-Dmaven.resolver.transport=wagon` is a documented workaround for exactly
+                    # this failure mode: https://maven.apache.org/guides/mini/guide-resolver-
+                    # transport.html). We tried it here and reverted it: tested live, with this
+                    # cluster's actual running squidward instance, using this exact settings.xml +
+                    # MAVEN_OPTS combination -- the default ("native") transport got a clean BUILD
+                    # SUCCESS resolving a real missing SWE-smith-java test dependency
+                    # (surefire-junit-platform:3.5.4) through the proxy with zero 407s, while
+                    # forcing `-Dmaven.resolver.transport=wagon` on the IDENTICAL request/proxy/
+                    # credentials consistently 407'd instead (AbstractHttpClientWagon ->
+                    # AuthorizationException). I.e. against this proxy, wagon is the broken
+                    # transport and native already works -- the opposite of the failure this
+                    # property is documented to fix. Do not add this override: it would trade a
+                    # transport that's confirmed working on this cluster's proxy for one
+                    # confirmed NOT to work, on the untested assumption that the originally
+                    # reported 407 (observed against a different, no-longer-running squidward
+                    # job) generalizes here. Revisit only with evidence from the specific proxy
+                    # instance that showed the original failure.
 
             env_args += f"--env MAVEN_OPTS={shlex.quote(' '.join(maven_opts_props))} "
             if gradle_opts_props:
@@ -3157,6 +3266,13 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
             )
             resolved = report[params.instance_id]["resolved"]
             metrics_to_update["resolved"] = resolved
+            # [CUSTOM-SWESMITH-CPP-REBUILD-INFRA 2026-12-03] Only set by swesmith_eval_driver.py
+            # when a C/C++ rebuild failed with the model's patch applied AND the same rebuild
+            # also failed against the golden (bug-patch-only) state -- see
+            # _golden_rebuild_also_fails. Absent for every other dataset/outcome.
+            metrics_to_update["rebuild_infra_suspected"] = report[params.instance_id].get(
+                "rebuild_infra_suspected"
+            )
         else:
             metrics_to_update["resolved"] = False
 
@@ -3181,6 +3297,11 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
             eval_timed_out=bool(persisted_metrics.eval_timed_out),
             agent_timed_out=bool(persisted_metrics.agent_timed_out),
             lost_trajectory=len(output_items) == 0,
+            skip_reason=persisted_metrics.skip_reason,
+            # Not read from persisted_metrics: it's computed fresh above, in THIS call, from
+            # the eval report that was just produced -- persisted_metrics was read from disk
+            # before that, so it would never see it (same reasoning as resolved_now above).
+            rebuild_infra_suspected=metrics_to_update.get("rebuild_infra_suspected"),
         )
 
         update_metrics(params.metrics_fpath, metrics_to_update)

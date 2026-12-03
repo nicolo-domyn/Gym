@@ -37,14 +37,57 @@ _DURATION_SUFFIX_RE = re.compile(r"\s\(?\d+(?:\.\d+)?\s?m?s\)?$", re.MULTILINE)
 
 # [CUSTOM-SWESMITH-TS-NPM-DASHDASH 2026-12-01] `npm run <script> <flag>` silently drops
 # <flag> instead of forwarding it to the test runner -- needs `npm run <script> -- <flag>`.
-# No-op for other invocation shapes (direct binary, pnpm/yarn, vitest's own CLI).
-_NPM_RUN_RE = re.compile(r"\bnpm run\s+\S+")
+# `npm test`/`npm t` (npm's own alias for the "test" script) has the SAME problem but is not
+# `npm run <script>` syntactically -- without the `-- ` before the flag, npm swallows it as
+# its OWN verbose-logging flag instead of forwarding it to the underlying runner (jest/vitest
+# never sees it). Confirmed via a real argv probe inside the Homebridge image: `npm test
+# --verbose` and `npm run test --verbose` both give the script `ARGV []`; only the `-- ` forms
+# forward anything. No-op for other invocation shapes (direct binary, pnpm/yarn, vitest's own
+# CLI).
+_NPM_RUN_RE = re.compile(r"\bnpm (?:run\s+\S+|test(?:-\S+)?|t)\b")
 
 
 def _append_test_runner_flag(test_cmd: str, flag: str) -> str:
     if _NPM_RUN_RE.search(test_cmd) and " -- " not in test_cmd:
         return f"{test_cmd} -- {flag}"
     return f"{test_cmd} {flag}"
+
+
+# [CUSTOM-SWESMITH-TS-CONDITIONAL-REPORTER 2026-12-03] Whether `--verbose`/`--reporter=verbose`
+# helps or HURTS depends on the shape of THIS instance's own FAIL_TO_PASS/PASS_TO_PASS names,
+# not just which test runner the profile uses:
+#   - vitest: many SWE-smith-ts profiles' dataset names are FILE-level (e.g.
+#     "src/canvas/Canvas.spec.ts"), which is exactly what vitest's DEFAULT reporter prints.
+#     `--reporter=verbose` makes vitest print one line per individual test case instead
+#     (e.g. "src/canvas/Canvas.spec.ts > StaticCanvas > toBlob"), so none of the file-level
+#     names ever appear in the log again. Confirmed on a real fabric.js run: 150/151 with NO
+#     flag, 0/151 with `--reporter=verbose` (same real fix, same image). Only add the flag
+#     when the dataset's own names are already per-test-case shaped (contain vitest's
+#     `describe > it` nesting separator) -- i.e. when the flag is actually load-bearing.
+#   - jest: some SWE-smith-ts profiles' names are genuine per-test descriptions (e.g.
+#     "should use `React.findDOMNode` when `nodeRef` is not provided", confirmed on
+#     reactjs/react-transition-group, 49 rows in the training mix) -- jest's default reporter
+#     never prints these (only "PASS/FAIL <file>"), so `--verbose` is genuinely needed there.
+#     Other profiles store `suite::<file>` or synthetic `jest_summary_N` names that NO jest
+#     log parser has ever produced (confirmed via `git log -S` on swesmith's parser history
+#     across all 212 commits) -- for those, `--verbose` cannot make them resolvable either
+#     way, so skip it rather than add npm-arg-forwarding risk for no benefit.
+_VITEST_PER_TEST_SEP = " > "
+_JEST_FILE_LEVEL_NAME_RE = re.compile(r"^[\w.\-]*::|^(?:jest|vitest)_summary_\d+$")
+
+
+def _expected_test_names(instance: dict) -> list:
+    return list(instance.get("FAIL_TO_PASS") or []) + list(instance.get("PASS_TO_PASS") or [])
+
+
+def _vitest_names_need_reporter_flag(instance: dict) -> bool:
+    names = _expected_test_names(instance)
+    return bool(names) and any(_VITEST_PER_TEST_SEP in n for n in names)
+
+
+def _jest_names_need_verbose_flag(instance: dict) -> bool:
+    names = _expected_test_names(instance)
+    return bool(names) and not any(_JEST_FILE_LEVEL_NAME_RE.match(n) for n in names)
 
 
 def _is_jest_or_vitest_profile(rp) -> bool:
@@ -118,11 +161,39 @@ def _rebuild_meson(testbed_dir: str, build_dir: Path, report: dict) -> bool:
     return _run_build_cmd(["meson", "compile", "-C", str(build_dir)], testbed_dir, report)
 
 
+# [CUSTOM-SWESMITH-CPP-BUILDDIR 2026-12-03] Not every profile's build lives at the literal
+# path `build/` -- some (Thrift: `cmake-build/`, Descent3: `builds/linux/`) use a different
+# name that their OWN test_cmd already `cd`s into before invoking ctest/meson. Confirmed via
+# `singularity exec` against the real SIFs: these images have no `build/CMakeCache.txt` at all,
+# only `<other-dir>/CMakeCache.txt`. Falling back to whatever directory the test command itself
+# targets (rather than only the hardcoded name) recovers these without guessing a build system.
+_CD_RE = re.compile(r"\bcd\s+(\S+)")
+
+
+def _candidate_build_dirs(testbed_dir: str, raw_test_cmd: str) -> list:
+    """Directories to check for CMake/meson build state: the conventional `build/`, plus any
+    directory the test command's own `cd <path>` targets."""
+    candidates = [Path(testbed_dir) / "build"]
+    for m in _CD_RE.finditer(raw_test_cmd):
+        path = m.group(1).strip("'\"")
+        if not path or path in (".", "..") or path.startswith("-") or path.startswith("$"):
+            continue
+        candidates.append(Path(testbed_dir) / path)
+    seen = set()
+    out = []
+    for c in candidates:
+        key = str(c)
+        if key not in seen:
+            seen.add(key)
+            out.append(c)
+    return out
+
+
 def _rebuild_if_needed(testbed_dir: str, raw_test_cmd: str, is_native_profile: bool, report: dict) -> None:
     """Best-effort rebuild for compiled C/C++ profiles.
 
     The patch flow (`git reset --hard` + `git apply`) is pure source-tree edits, which is
-    enough for interpreted languages but not here: `build/` still holds binaries compiled
+    enough for interpreted languages but not here: the build dir still holds binaries compiled
     from the image's ORIGINAL source, so the test command reruns stale binaries and neither
     the injected bug nor the model's fix ever gets tested.
 
@@ -134,28 +205,46 @@ def _rebuild_if_needed(testbed_dir: str, raw_test_cmd: str, is_native_profile: b
     flags this driver can't reconstruct) -- recorded as `rebuild_error` rather than guessed,
     which `main()` treats as a hard eval failure instead of silently testing a stale binary.
 
+    The build dir itself is not assumed to be literally named `build/` -- see
+    `_candidate_build_dirs` -- since some profiles' own test commands `cd` into a
+    differently-named one.
+
     `is_native_profile` (a real CppProfile/CProfile isinstance check) gates all of this --
     Python/Go/Rust/JS profiles never have this stale-binary failure mode in the first place.
     """
-    build_dir = Path(testbed_dir) / "build"
-    if (build_dir / "CMakeCache.txt").exists():
-        _rebuild_cmake(testbed_dir, build_dir, report)
-        return
-    if (build_dir / "build.ninja").exists():
-        if "--no-rebuild" in raw_test_cmd:
-            _rebuild_meson(testbed_dir, build_dir, report)
-        return
+    candidates = _candidate_build_dirs(testbed_dir, raw_test_cmd)
+    for build_dir in candidates:
+        if (build_dir / "CMakeCache.txt").exists():
+            _rebuild_cmake(testbed_dir, build_dir, report)
+            if "rebuild_error" in report:
+                # Known build dir, command itself failed/timed out -- could be the model's
+                # patch (compile error) OR an infra issue (e.g. a reconfigure that still needs
+                # the network). See `_golden_rebuild_also_fails` in main().
+                report["rebuild_error_kind"] = "build_failed"
+            return
+    for build_dir in candidates:
+        if (build_dir / "build.ninja").exists():
+            if "--no-rebuild" in raw_test_cmd:
+                _rebuild_meson(testbed_dir, build_dir, report)
+                if "rebuild_error" in report:
+                    report["rebuild_error_kind"] = "build_failed"
+            return
     if not is_native_profile:
         return
     if re.search(r"\bmake\b", raw_test_cmd):
         # e.g. jq's "make check" -- make's own staleness check already covers this.
         return
     report["rebuild_error"] = (
-        "native-compiled profile with no known build dir (no build/CMakeCache.txt or "
-        "build/build.ninja) and a test_cmd that does not appear to invoke a build tool itself "
-        f"({raw_test_cmd!r}); refusing to guess a generic rebuild command for an unknown build "
-        "system rather than risk silently testing a stale or differently-configured binary."
+        "native-compiled profile with no known build dir (no CMakeCache.txt or build.ninja "
+        f"under build/ or under any `cd <path>` the test_cmd targets: checked {candidates!r}) "
+        f"and a test_cmd that does not appear to invoke a build tool itself ({raw_test_cmd!r}); "
+        "refusing to guess a generic rebuild command for an unknown build system rather than "
+        "risk silently testing a stale or differently-configured binary."
     )
+    # Structural, not a one-off command failure: retrying without the model's patch would
+    # fail identically, so this is never a candidate for the infra/model-fault distinction
+    # below -- always a hard, permanent failure for this profile.
+    report["rebuild_error_kind"] = "no_build_dir"
 
 
 def _catch2_test_cmd(testbed_dir: str, fallback_test_cmd: str, expected_test_names: set) -> str:
@@ -180,8 +269,11 @@ def _catch2_test_cmd(testbed_dir: str, fallback_test_cmd: str, expected_test_nam
     # (empty/invalid output), which this function's own fail-open would then mask as "no
     # Catch2 fix needed" instead of "discovery failed". Confirmed directly: this was the
     # reason the fix appeared to do nothing on the first attempt.
-    build_dir = Path(testbed_dir) / "build"
-    if not (build_dir / "CMakeCache.txt").exists():
+    build_dir = next(
+        (d for d in _candidate_build_dirs(testbed_dir, fallback_test_cmd) if (d / "CMakeCache.txt").exists()),
+        None,
+    )
+    if build_dir is None:
         return fallback_test_cmd
     try:
         discover = subprocess.run(
@@ -240,14 +332,17 @@ def _catch2_test_cmd(testbed_dir: str, fallback_test_cmd: str, expected_test_nam
 
 
 def _resolve_test_cmd(rp, instance: dict, testbed_dir: str, test_cmd: str) -> str:
-    """Build the real per-repo test command, patching in a per-test reporter flag that many
-    SWE-smith TypeScript/JavaScript repo profiles omit.
+    """Build the real per-repo test command, conditionally patching in a per-test reporter
+    flag that SOME SWE-smith TypeScript/JavaScript repo profiles need -- and that others
+    actively need to NOT have.
 
-    `parse_log_jest` needs `--verbose` (else only `PASS/FAIL <file>` lines, no per-test
-    names); `parse_log_vitest` needs `--reporter=verbose` (else one aggregate per-file line,
-    misparsed as a single test). Detected via bytecode inspection of `log_parser` (a bound
-    method per profile subclass) rather than `dataset_name` matching, so it works for every
-    SWE-smith language.
+    `parse_log_jest` can use `--verbose` to get per-test names instead of `PASS/FAIL <file>`
+    lines; `parse_log_vitest` can use `--reporter=verbose` to get per-test lines instead of one
+    aggregate per-file line. But whether that's actually an improvement depends on the
+    INSTANCE's own FAIL_TO_PASS/PASS_TO_PASS name shape -- see `_vitest_names_need_reporter_flag`
+    / `_jest_names_need_verbose_flag` for the full story and evidence. Runner detected via
+    bytecode inspection of `log_parser` (a bound method per profile subclass) rather than
+    `dataset_name` matching, so it works for every SWE-smith language.
 
     `test_cmd` is the raw command the caller already resolved via `rp.get_test_cmd(instance)`
     -- `main()` needs that same value before this function runs, to decide whether a
@@ -257,12 +352,14 @@ def _resolve_test_cmd(rp, instance: dict, testbed_dir: str, test_cmd: str) -> st
     called_names = getattr(getattr(log_parser_func, "__code__", None), "co_names", ())
 
     if "parse_log_jest" in called_names and "--verbose" not in test_cmd:
-        test_cmd = _append_test_runner_flag(test_cmd, "--verbose")
+        if _jest_names_need_verbose_flag(instance):
+            test_cmd = _append_test_runner_flag(test_cmd, "--verbose")
     elif "parse_log_vitest" in called_names and "--reporter=" not in test_cmd:
         # npm/pnpm/yarn script invocations forward trailing args to the underlying test
         # runner's own CLI, so appending to the end of the (possibly multi-command) string
         # reaches vitest's arg parser; verified empirically for `pnpm test:node`.
-        test_cmd = _append_test_runner_flag(test_cmd, "--reporter=verbose")
+        if _vitest_names_need_reporter_flag(instance):
+            test_cmd = _append_test_runner_flag(test_cmd, "--reporter=verbose")
     elif "parse_log_catch2" in called_names:
         # See _catch2_test_cmd's own docstring: ctest has no generic way to forward a
         # reporter flag to the underlying Catch2 binary, so this bypasses ctest entirely
@@ -272,6 +369,56 @@ def _resolve_test_cmd(rp, instance: dict, testbed_dir: str, test_cmd: str) -> st
         test_cmd = _catch2_test_cmd(testbed_dir, test_cmd, expected)
 
     return test_cmd
+
+
+# [CUSTOM-SWESMITH-CPP-ISINSTANCE-DUPCLASS 2026-12-03] The vendored SWE-smith source
+# (swesmith/profiles/cpp.py) has an upstream bug: it defines `class CppProfile(RepoProfile)`
+# once, then later in the SAME module redefines `class CppProfile(CppProfile)` (same name,
+# subclassing itself). Only the second (later) class object is importable as
+# `swesmith.profiles.cpp.CppProfile` -- so a plain `isinstance(rp, CppProfile)` only matches
+# profile classes defined AFTER that second definition in the module; the ~76 profile classes
+# defined BEFORE it, which subclass the FIRST (shadowed) CppProfile, fail the check even though
+# they are semantically CppProfile subclasses. Walking the MRO by (module, qualified name)
+# instead of by class identity is immune to which of the two identically-named class objects
+# happened to get imported.
+def _is_native_cpp_or_c_profile(rp) -> bool:
+    """Equivalent to `isinstance(rp, (CppProfile, CProfile))`, but robust to the duplicate-class
+    bug above."""
+    for klass in type(rp).__mro__:
+        if klass.__module__ == "swesmith.profiles.cpp" and klass.__qualname__ == "CppProfile":
+            return True
+        if klass.__module__ == "swesmith.profiles.c" and klass.__qualname__ == "CProfile":
+            return True
+    return False
+
+
+def _golden_rebuild_also_fails(
+    testbed_dir: str, raw_test_cmd: str, is_native_profile: bool, bug_patch: str
+) -> bool:
+    """Retry the same rebuild against the golden state (bug patch only, no model patch) after a
+    rebuild failure with the model's patch applied.
+
+    Returns True if the rebuild ALSO fails without the model's patch (infra problem -- the
+    sample should be masked, not scored 0), False if it succeeds there (the model's patch is
+    genuinely what broke the build).
+
+    Best-effort: any failure to even get back to a clean, bug-patched state (git reset/apply
+    itself failing) is treated as an infra problem too, not attributed to the model.
+    """
+    reset = subprocess.run(["git", "reset", "--hard"], cwd=testbed_dir, capture_output=True, text=True)
+    if reset.returncode != 0:
+        return True
+    retry_patch_path = Path(testbed_dir) / ".swesmith_bug_retry.diff"
+    retry_patch_path.write_text(bug_patch)
+    apply_result = subprocess.run(
+        ["git", "apply", "--verbose", str(retry_patch_path)], cwd=testbed_dir, capture_output=True, text=True
+    )
+    retry_patch_path.unlink(missing_ok=True)
+    if apply_result.returncode != 0:
+        return True
+    golden_report: dict = {}
+    _rebuild_if_needed(testbed_dir, raw_test_cmd, is_native_profile, golden_report)
+    return "rebuild_error" in golden_report
 
 
 def main() -> int:
@@ -287,8 +434,6 @@ def main() -> int:
     from swesmith.constants import TEST_OUTPUT_END, TEST_OUTPUT_START
     from swesmith.harness.grading import get_eval_report
     from swesmith.profiles import registry
-    from swesmith.profiles.c import CProfile
-    from swesmith.profiles.cpp import CppProfile
 
     with open(args.dataset_path) as f:
         instance = json.loads(f.readline())
@@ -361,7 +506,7 @@ def main() -> int:
     report["patch_exists"] = True
 
     raw_test_cmd, _ = rp.get_test_cmd(instance)
-    is_native_profile = isinstance(rp, (CppProfile, CProfile))
+    is_native_profile = _is_native_cpp_or_c_profile(rp)
     _rebuild_if_needed(args.testbed_dir, raw_test_cmd, is_native_profile, report)
     if "rebuild_error" in report:
         # A required rebuild failed, timed out, or has no safe generic path for this profile's
@@ -370,6 +515,18 @@ def main() -> int:
         # model's patch against the WRONG binary (this masked real pass/fail differences on
         # openh264/pistache/fast_float no-op-patch runs before this fix). Treat it as a hard
         # eval failure instead of a silent pass-through.
+        if report.get("rebuild_error_kind") == "build_failed":
+            # [CUSTOM-SWESMITH-CPP-REBUILD-INFRA 2026-12-03] A rebuild failure here could be
+            # the model's patch (a genuine compile error) OR an infra problem unrelated to the
+            # patch (e.g. a reconfigure step that still needs the network, a transient
+            # rebuild timeout) -- scoring both as "model got it wrong" would train on noise.
+            # Distinguish by retrying the exact same rebuild against the GOLDEN state (bug
+            # patch only, no model patch): if it fails there too, the model's patch isn't at
+            # fault -- `main()`'s caller (SWESmithDatasetProcessor) masks the sample instead of
+            # scoring it 0.
+            report["rebuild_infra_suspected"] = _golden_rebuild_also_fails(
+                args.testbed_dir, raw_test_cmd, is_native_profile, bug_patch
+            )
         report["resolved"] = False
         write_report(report)
         return 0
