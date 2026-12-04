@@ -207,6 +207,7 @@ def test_token_compare_keeps_error_message_when_rejected():
         ("1000.5", "1000.0", 1e-3, False, True),  # relative
         ("3", "4", 1.0, False, False),  # integers stay exact
         ("0.4000000001", "0.4", None, True, True),  # the default 1e-6 rule is unchanged
+        ("1" + "0" * 40 + ".5", "0." + "1" * 40, None, False, False),  # quantize overflow rejects, no crash
     ],
 )
 def test_float_tolerance(printed, expected, float_tol, ok_off, ok_on):
