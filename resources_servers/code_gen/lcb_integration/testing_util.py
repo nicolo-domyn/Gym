@@ -25,7 +25,7 @@ import traceback
 
 # used for debugging to time steps
 from datetime import datetime
-from decimal import Decimal
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, InvalidOperation
 from enum import Enum
 from io import BytesIO, StringIO
 
@@ -356,6 +356,67 @@ def get_stripped_lines(val: str):
 CHECKER_MODES = ("exact", "unordered_lines", "unordered_tokens", "custom")
 
 
+def _token_match(pred: str, gt: str, case_insensitive: bool, float_tolerance: bool, float_tol: float | None) -> bool:
+    """One output token against the expected one, for the relaxed comparators below.
+
+    Same rules as the line comparison (exact, letter case when the row allows it, decimal
+    equality, reals within FLOAT_TOL), plus, with `float_tolerance`, the row's own `float_tol`
+    (absolute or relative) or, without one, agreement at the expected token's printed precision
+    (expected "0.28571" accepts "0.285714": rounded or truncated to 5 decimals).
+    """
+    if pred == gt or (case_insensitive and pred.lower() == gt.lower()):
+        return True
+    try:
+        dp, dg = Decimal(pred), Decimal(gt)
+    except (InvalidOperation, ValueError):
+        return False
+    if dp == dg:
+        return True
+    if not (dp.is_finite() and dg.is_finite()):
+        return False
+    is_real = any(c in pred + gt for c in ".eE")
+    if not is_real:
+        return False
+    if _floats_close(float(dp), float(dg)):
+        return True
+    if not float_tolerance:
+        return False
+    if float_tol is not None:
+        return abs(float(dp) - float(dg)) <= float_tol * max(1.0, abs(float(dg)))
+    if "." in gt and not any(c in gt for c in "eE"):
+        quantum = Decimal(1).scaleb(-len(gt.split(".", 1)[1]))
+        return dp.quantize(quantum, rounding=ROUND_HALF_UP) == dg or dp.quantize(quantum, rounding=ROUND_DOWN) == dg
+    return False
+
+
+def relaxed_stdout_match(
+    prediction: str,
+    gt_out: str,
+    case_insensitive: bool = False,
+    token_compare: bool = False,
+    float_tolerance: bool = False,
+    float_tol: float | None = None,
+) -> bool:
+    """Opt-in fallback after the line-by-line comparison rejected an output.
+
+    token_compare: compare the whitespace-separated tokens of the whole output, ignoring how
+    they are split into lines (the Codeforces default checker). Otherwise the line structure
+    must match and tokens are compared line by line. float_tolerance: see _token_match.
+    """
+    if token_compare:
+        pairs = [(prediction.split(), gt_out.split())]
+    else:
+        pred_lines, gt_lines = get_stripped_lines(prediction), get_stripped_lines(gt_out)
+        if len(pred_lines) != len(gt_lines):
+            return False
+        pairs = [(p.split(), g.split()) for p, g in zip(pred_lines, gt_lines)]
+    return all(
+        len(pt) == len(gt)
+        and all(_token_match(p, g, case_insensitive, float_tolerance, float_tol) for p, g in zip(pt, gt))
+        for pt, gt in pairs
+    )
+
+
 def compile_checker(checker_code: str | None):
     """Return the row's `check(input, output, expected)` function, or None if it cannot be built."""
     if not checker_code:
@@ -551,9 +612,13 @@ def grade_stdio(
     case_insensitive: bool = False,
     checker: str = "exact",
     checker_code: str | None = None,
+    token_compare: bool = False,
+    float_tolerance: bool = False,
+    float_tol: float | None = None,
 ):
     # Built before the candidate code is compiled or run.
     check_fn = compile_checker(checker_code) if checker == "custom" else None
+    relaxed = token_compare or float_tolerance
 
     ## runtime doesn't interact well with __name__ == '__main__'
     code = clean_if_name(code)
@@ -636,10 +701,16 @@ def grade_stdio(
         }
 
         if len(stripped_prediction_lines) != len(stripped_gt_out_lines):
+            if relaxed and relaxed_stdout_match(
+                prediction, gt_out, case_insensitive, token_compare, float_tolerance, float_tol
+            ):
+                all_results.append(True)
+                continue
             all_results.append(-2)
             WA_send_args["error_message"] = "Wrong answer: mismatched output length"
             return all_results, WA_send_args
 
+        line_mismatch = False
         for output_line_idx, (
             stripped_prediction_line,
             stripped_gt_out_line,
@@ -662,12 +733,12 @@ def grade_stdio(
 
             success, decimal_prediction_line = convert_line_to_decimals(stripped_prediction_line)
             if not success:
-                all_results.append(-2)
-                return all_results, WA_send_args
+                line_mismatch = True
+                break
             success, decimal_gtout_line = convert_line_to_decimals(stripped_gt_out_line)
             if not success:
-                all_results.append(-2)
-                return all_results, WA_send_args
+                line_mismatch = True
+                break
 
             if decimal_prediction_line == decimal_gtout_line:
                 continue
@@ -685,6 +756,12 @@ def grade_stdio(
             ):
                 continue
 
+            line_mismatch = True
+            break
+        if line_mismatch and not (
+            relaxed
+            and relaxed_stdout_match(prediction, gt_out, case_insensitive, token_compare, float_tolerance, float_tol)
+        ):
             all_results.append(-2)
             return all_results, WA_send_args
         all_results.append(True)
@@ -767,6 +844,9 @@ def run_test(in_outs, test=None, debug=False, timeout=6):
                     case_insensitive=bool(in_outs.get("case_insensitive")),
                     checker=in_outs.get("checker") or "exact",
                     checker_code=in_outs.get("checker_code"),
+                    token_compare=bool(in_outs.get("token_compare")),
+                    float_tolerance=bool(in_outs.get("float_tolerance")),
+                    float_tol=in_outs.get("float_tol"),
                 )
                 return results, metadata
             except Exception as e:
