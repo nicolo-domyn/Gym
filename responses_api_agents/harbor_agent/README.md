@@ -61,7 +61,10 @@ Common `harbor_environment_kwargs` for this environment:
 - `workdir`: override container working directory.
 - `singularity_scratch_dir`: host directory under which each container gets a fresh
   scratch directory for its `/tmp` and `$HOME` (default: `$TMPDIR` or `/tmp`), removed
-  when the container stops.
+  when the container stops. Created if missing.
+- `singularity_scratch_workdir`: put the workdir on that scratch directory too (default
+  `false`), out of the 64 MiB `--writable-tmpfs` overlay. Only for images that ship nothing
+  in the workdir: the scratch directory hides what the image has there.
 - `singularity_network_isolation`: run each container in its own network namespace
   (default `true`, see "Container network" below).
 - `singularity_socket_dir`: host directory for the per-container unix sockets of network
@@ -88,9 +91,14 @@ With `singularity_network_isolation: true` each container runs with
   in a thread of its own, and the container's proxy variables point there. A temporary
   forwarder covers the task's `setup.sh`, which runs before the server. With no proxy, or
   with `allow_internet = false` in the task, the container has no way out.
-- **`/etc/hosts`.** Generated and bound read-only. It maps `localhost` and the node's
-  hostname to loopback, because the images' file is empty and `localhost` used to be
+- **Host name and `/etc/hosts`.** The container's hostname is `sandbox` (`--hostname`),
+  not the node's. `/etc/hosts` is generated and bound read-only: it maps `localhost` and
+  `sandbox` to loopback, because the images' file is empty and `localhost` used to be
   resolved by the cluster DNS.
+
+In both modes the shell prompt the model reads is `user@sandbox:<dir>$`: bootstrap copies a
+`.bashrc` and a `.bash_profile` that set it into the container's `$HOME` (its scratch
+directory), because the images' `/etc/bash.bashrc` would show the host user and node.
 
 The proxy should refuse non-public destinations (squidward `DENY_NON_PUBLIC_DST=true`):
 otherwise cluster services on ports 80/443 stay reachable through it. With `false` the
