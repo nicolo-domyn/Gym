@@ -221,6 +221,12 @@ _CONTAINER_HOSTNAME = "sandbox"
 _SHELL_RC = "PS1='user@sandbox:\\w\\$ '\n"
 _SHELL_PROFILE = "[ -f ~/.bashrc ] && . ~/.bashrc\n"
 
+# [CUSTOM] Variables in which Singularity (or Apptainer) shows host paths in the container: the
+# host side of every bind (staging, trial dirs, task files) and the image's path. The
+# bootstrap removes them before setup.sh and the server: the agent's shell and the verifier
+# inherit the server's environment. (--containall already keeps the host's own variables out.)
+_HOST_PATH_ENV_VARS = ("SINGULARITY_BIND", "SINGULARITY_CONTAINER", "APPTAINER_BIND", "APPTAINER_CONTAINER")
+
 
 def _host_proxy(environ: Mapping[str, str]) -> urllib.parse.SplitResult | None:
     """[CUSTOM] The proxy the container must reach, from the SINGULARITYENV_ proxy variables.
@@ -698,6 +704,8 @@ class SingularityEnvironment(BaseEnvironment):
             "# First arg is WORKDIR (container cwd), rest are server args.\n"
             'export WORKDIR="${1:-/app}"; shift\n'
             'export HARBOR_STAGING="/staging/env_files"\n'
+            "# [CUSTOM] No host paths in the environment: see _HOST_PATH_ENV_VARS.\n"
+            f"unset {' '.join(_HOST_PATH_ENV_VARS)}\n"
             "\n"
             'mkdir -p "$WORKDIR"\n'
             "# [CUSTOM] tmux socket dir in /, outside the workdir: tests check what the agent left\n"

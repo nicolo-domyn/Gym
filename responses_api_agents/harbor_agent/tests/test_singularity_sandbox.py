@@ -29,6 +29,7 @@ import pytest
 from responses_api_agents.harbor_agent.custom_envs.singularity import singularity
 from responses_api_agents.harbor_agent.custom_envs.singularity.singularity import (
     _CONTAINER_HOSTNAME,
+    _HOST_PATH_ENV_VARS,
     _SHELL_PROFILE,
     _SHELL_RC,
     SingularityEnvironment,
@@ -117,3 +118,20 @@ def test_prompt_from_startup_files(tmp_path: Path, shell_args: list[str]) -> Non
         timeout=30,
     )
     assert r.stdout == "user@sandbox:\\w\\$ "
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_bootstrap_removes_host_paths() -> None:
+    """The variables Singularity sets with host paths are gone after the bootstrap's unset."""
+    host = {v: "/leonardo_scratch/host/path" for v in _HOST_PATH_ENV_VARS}
+    r = subprocess.run(
+        ["bash", "-c", f"unset {' '.join(_HOST_PATH_ENV_VARS)}; env"],
+        env={"PATH": "/usr/bin:/bin", "SINGULARITY_NAME": "image.sif", **host},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    names = {line.split("=", 1)[0] for line in r.stdout.splitlines()}
+    assert not names & set(_HOST_PATH_ENV_VARS)
+    assert "SINGULARITY_NAME=image.sif" in r.stdout
+    assert set(_HOST_PATH_ENV_VARS) >= {"SINGULARITY_BIND", "SINGULARITY_CONTAINER"}

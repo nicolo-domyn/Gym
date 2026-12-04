@@ -221,6 +221,21 @@ class NemoGymLLM(BaseLLM):
                 content = parts[1] if len(parts) > 1 else ""
 
         if isinstance(choice, dict) and choice.get("finish_reason") == "length":
+            # [CUSTOM-CONTEXT-FULL] vLLM caps a response at max_model_len minus the prompt, so a
+            # response cut where prompt + completion reach the context limit means the context
+            # is full, not that the model wrote too much. terminus-2 would answer an
+            # OutputLengthExceededError with "you exceeded <max_output_tokens> tokens ... break
+            # it into chunks" and retry on a context that only grows: end the episode instead,
+            # as for the other context-length errors above.
+            usage = response_dict.get("usage")
+            if isinstance(usage, dict):
+                used = (usage.get("prompt_tokens") or 0) + (usage.get("completion_tokens") or 0)
+                context_limit = self.get_model_context_limit()
+                if used >= context_limit:
+                    self.context_length_exceeded = True
+                    raise ContextLengthExceededError(
+                        f"Model {self._model_name} context length exceeded ({used} tokens, limit {context_limit})"
+                    )
             raise OutputLengthExceededError(
                 f"Model {self._model_name} hit max_tokens limit. "
                 "Response was truncated. Consider increasing max_tokens if possible.",
@@ -246,6 +261,12 @@ class NemoGymLLM(BaseLLM):
                 logprobs,
                 routed_experts,
             )
+
+        # [CUSTOM-CONTEXT-FULL] terminus-2's _query_llm retries a ContextLengthExceededError
+        # (up to 3 attempts, same prompt): if a retry fits in the context, the episode goes on,
+        # so the flag must not stay set. It reports whether the last call overflowed, i.e.
+        # whether the episode ended on the context limit.
+        self.context_length_exceeded = False
 
         return LLMResponse(
             content=content,
