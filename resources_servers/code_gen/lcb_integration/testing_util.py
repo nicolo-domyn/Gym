@@ -385,7 +385,12 @@ def _token_match(pred: str, gt: str, case_insensitive: bool, float_tolerance: bo
         return abs(float(dp) - float(dg)) <= float_tol * max(1.0, abs(float(dg)))
     if "." in gt and not any(c in gt for c in "eE"):
         quantum = Decimal(1).scaleb(-len(gt.split(".", 1)[1]))
-        return dp.quantize(quantum, rounding=ROUND_HALF_UP) == dg or dp.quantize(quantum, rounding=ROUND_DOWN) == dg
+        try:
+            return (
+                dp.quantize(quantum, rounding=ROUND_HALF_UP) == dg or dp.quantize(quantum, rounding=ROUND_DOWN) == dg
+            )
+        except InvalidOperation:  # result needs more digits than the context allows
+            return False
     return False
 
 
