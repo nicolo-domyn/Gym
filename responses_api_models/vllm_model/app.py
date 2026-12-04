@@ -480,6 +480,12 @@ class VLLMModel(SimpleResponsesAPIModel):
                 raise e
 
         choice_dict = chat_completion_dict["choices"][0]
+        # [CUSTOM] vLLM's repetition_detection (passed through extra_body) ends a looping
+        # generation with finish_reason "repetition", which the OpenAI schema below rejects.
+        # Report it as "length": the rollout is cut like one that hit the output cap, so
+        # NeMo-RL marks it truncated (incomplete_details max_output_tokens).
+        if choice_dict.get("finish_reason") == "repetition":
+            choice_dict["finish_reason"] = "length"
         if self.config.uses_reasoning_parser:
             # See the TODO wrt reasoning_content above
             reasoning_content = choice_dict["message"].get("reasoning_content") or choice_dict["message"].get(

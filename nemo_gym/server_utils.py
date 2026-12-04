@@ -115,7 +115,11 @@ def set_global_aiohttp_client(cfg: GlobalAIOHTTPAsyncClientConfig) -> ClientSess
         # timeout at all -- every call made via this global client (agent /run calls
         # included, via rollout_collection.py's _post_subroutine) can hang forever if the
         # downstream handler ever fails without an explicit sub-routine error.
-        timeout=ClientTimeout(total=3600),
+        # [CUSTOM 2026-11-19] 3600 -> 14400: in the code+IF 64k GRPO smoke, KV-bound vLLM
+        # engines (~100 in flight + ~160 queued per GPU) made long code rollouts exceed 1 h;
+        # a timeout restarts the whole generation (MAX_NUM_TRIES), wasting it. 4 h matches
+        # STEP_HANG_TIMEOUT_S; staleness is still bounded by async max age.
+        timeout=ClientTimeout(total=14400),
         cookie_jar=DummyCookieJar(),
     )
 
