@@ -209,6 +209,23 @@ _PROXY_ENV_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https
 _ISOLATED_NO_PROXY = "localhost,127.0.0.1,::1"
 # sun_path holds 107 bytes plus the terminator; keep a margin.
 _MAX_UNIX_SOCKET_PATH = 100
+# Host name of a network-isolated container (--hostname), mapped to loopback in its /etc/hosts.
+_CONTAINER_HOSTNAME = "sandbox"
+
+# [CUSTOM] Shell startup files the bootstrap copies into the container's $HOME (the per-trial
+# scratch). The images' /etc/bash.bashrc sets PS1 to `\u@\h:\w\$ `, so the model read the host
+# user and node (e.g. `mmilesi0@lrdn0035:/app$`) in every observation. A login shell (tmux runs
+# `bash --login`) reads ~/.bash_profile after /etc/profile, an interactive non-login shell reads
+# ~/.bashrc after /etc/bash.bashrc: both end with this prompt. "user", not "root": a root prompt
+# invites apt-get and writes to /usr, which fail without --fakeroot.
+_SHELL_RC = "PS1='user@sandbox:\\w\\$ '\n"
+_SHELL_PROFILE = "[ -f ~/.bashrc ] && . ~/.bashrc\n"
+
+# [CUSTOM] Variables in which Singularity (or Apptainer) shows host paths in the container: the
+# host side of every bind (staging, trial dirs, task files) and the image's path. The
+# bootstrap removes them before setup.sh and the server: the agent's shell and the verifier
+# inherit the server's environment. (--containall already keeps the host's own variables out.)
+_HOST_PATH_ENV_VARS = ("SINGULARITY_BIND", "SINGULARITY_CONTAINER", "APPTAINER_BIND", "APPTAINER_CONTAINER")
 
 
 def _host_proxy(environ: Mapping[str, str]) -> urllib.parse.SplitResult | None:
@@ -267,11 +284,11 @@ def _hosts_file(hostname: str) -> str:
 
     The images' /etc/hosts is empty (the host's is not bound: --no-mount bind-paths) and the
     cluster DNS resolved `localhost`; without network that fails, and so would every test
-    reaching a server on http://localhost. The node's hostname maps to loopback too, the
+    reaching a server on http://localhost. The container's hostname maps to loopback too, the
     only address the container has.
 
     Args:
-        hostname: The node's hostname (what gethostname() returns in the container).
+        hostname: What gethostname() returns in the container (_CONTAINER_HOSTNAME).
 
     Returns:
         The file's content.
@@ -418,12 +435,19 @@ class SingularityEnvironment(BaseEnvironment):
             --writable-tmpfs overlay, which is capped at 64 MiB ("sessiondir max size") and
             was filled by the verifier's `pip install` of test dependencies (ENOSPC). The
             directory is new for every container and removed in stop(), so nothing is
-            shared between trials, and the host $HOME is never touched.
+            shared between trials, and the host $HOME is never touched. Created if missing.
+        singularity_scratch_workdir: [CUSTOM] Put the workdir on that scratch directory too
+            (default False). The bootstrap copies the task's files into the workdir, and the
+            agent writes its outputs there: in the overlay, a 5001 x 1001 CSV already failed
+            with ENOSPC. Only for images that ship nothing in the workdir (true of the harbor
+            category images, whose /app is empty): --scratch hides what the image has there.
+            Ignored when the workdir is / or already lies under /tmp or $HOME.
         singularity_network_isolation: [CUSTOM] Run every container in its own network
             namespace with only loopback (default True; see _start_isolated_server). The
             ports a task opens no longer collide between trials, the exec server is not
-            reachable from other containers, and the only way out is the proxy. False keeps
-            the shared host network and the TCP exec server.
+            reachable from other containers, and the only way out is the proxy. The
+            container's hostname is _CONTAINER_HOSTNAME, not the node's. False keeps the
+            shared host network and the TCP exec server.
         singularity_socket_dir: [CUSTOM] Host directory for the per-container unix sockets of
             network isolation (default /tmp). Socket paths are limited to ~107 bytes, so it
             must be short: not $TMPDIR, which may point to a long Lustre path.
@@ -442,6 +466,7 @@ class SingularityEnvironment(BaseEnvironment):
         singularity_no_mount: str | None = None,
         singularity_fakeroot: bool = True,
         singularity_scratch_dir: Path | str | None = None,
+        singularity_scratch_workdir: bool = False,
         singularity_network_isolation: bool = True,
         singularity_socket_dir: Path | str = "/tmp",
         workdir: str | None = None,
@@ -453,6 +478,7 @@ class SingularityEnvironment(BaseEnvironment):
         self._network_isolation = singularity_network_isolation
         self._socket_base = str(singularity_socket_dir)
         self._scratch_base = str(singularity_scratch_dir) if singularity_scratch_dir else None
+        self._scratch_workdir = singularity_scratch_workdir
         if singularity_image_cache_dir:
             self._image_cache_dir = Path(singularity_image_cache_dir)
         else:
@@ -663,6 +689,9 @@ class SingularityEnvironment(BaseEnvironment):
         shutil.copy(server_script, staging_server)
         # [CUSTOM] Imported by the server (--proxy-forward) and run by bootstrap during setup.sh.
         shutil.copy(Path(__file__).parent / "proxy_forwarder.py", self._staging_dir / "proxy_forwarder.py")
+        # [CUSTOM] Shell startup files with a fixed prompt, copied into $HOME by bootstrap.
+        (self._staging_dir / "bashrc").write_text(_SHELL_RC)
+        (self._staging_dir / "bash_profile").write_text(_SHELL_PROFILE)
 
         # Create bootstrap script: run task setup once, then start server.
         # Server is invoked as "_hbexec.py" (non-obvious name so agent kill commands
@@ -675,6 +704,8 @@ class SingularityEnvironment(BaseEnvironment):
             "# First arg is WORKDIR (container cwd), rest are server args.\n"
             'export WORKDIR="${1:-/app}"; shift\n'
             'export HARBOR_STAGING="/staging/env_files"\n'
+            "# [CUSTOM] No host paths in the environment: see _HOST_PATH_ENV_VARS.\n"
+            f"unset {' '.join(_HOST_PATH_ENV_VARS)}\n"
             "\n"
             'mkdir -p "$WORKDIR"\n'
             "# [CUSTOM] tmux socket dir in /, outside the workdir: tests check what the agent left\n"
@@ -682,10 +713,18 @@ class SingularityEnvironment(BaseEnvironment):
             'export TMUX_TMPDIR="/.tmux-sockets"\n'
             'mkdir -p "$TMUX_TMPDIR"\n'
             "\n"
+            "# [CUSTOM] Fixed shell prompt (user@sandbox) instead of the host user and node: see\n"
+            "# _SHELL_RC. $HOME is the container's fresh scratch, so nothing of the host is touched.\n"
+            'if [ -n "${HOME:-}" ] && [ -d "$HOME" ]; then\n'
+            '    cp /staging/bashrc "$HOME/.bashrc"\n'
+            '    cp /staging/bash_profile "$HOME/.bash_profile"\n'
+            "fi\n"
+            "\n"
             "# [CUSTOM] Deliver the task's environment files into the workdir, as the Dockerfile's\n"
             "# `COPY files/ /app/` would: the shared category images do not bake them in.\n"
-            "# The copy lives in the container's writable tmpfs, so the model works on its own\n"
-            "# copy and never edits the task store bind-mounted at $HARBOR_STAGING.\n"
+            "# The copy lives in the container's writable tmpfs (or its scratch directory, with\n"
+            "# singularity_scratch_workdir), so the model works on its own copy and never edits\n"
+            "# the task store bind-mounted at $HARBOR_STAGING.\n"
             "# Entry by entry: `cp -a src/. dst/` would also try to set the workdir's own\n"
             "# timestamps, which fails on a root-owned image dir.\n"
             'if [ -d "$HARBOR_STAGING" ]; then\n'
@@ -857,6 +896,8 @@ class SingularityEnvironment(BaseEnvironment):
           there. Without a proxy, or with allow_internet=false, there is no way out at all.
         - /etc/hosts is generated (_hosts_file): `localhost` used to be resolved by the
           cluster DNS, which the container cannot reach any more.
+        - `--hostname _CONTAINER_HOSTNAME` (its own UTS namespace, unprivileged): the node's
+          name no longer shows in the container. /etc/hosts maps it to loopback.
 
         Raises:
             ValueError: if the exec socket path would be too long (singularity_socket_dir),
@@ -871,7 +912,7 @@ class SingularityEnvironment(BaseEnvironment):
                 "set singularity_socket_dir to a shorter directory"
             )
         hosts_file = self._run_dir / "hosts"
-        hosts_file.write_text(_hosts_file(socket.gethostname()))
+        hosts_file.write_text(_hosts_file(_CONTAINER_HOSTNAME))
         binds = ["-B", f"{hosts_file}:/etc/hosts:ro"]
 
         # The container gets the forwarder's address instead of the real proxy's.
@@ -908,6 +949,8 @@ class SingularityEnvironment(BaseEnvironment):
                 "--net",
                 "--network",
                 "none",
+                "--hostname",
+                _CONTAINER_HOSTNAME,
                 *binds,
                 str(self._sif_path),
                 *self._bootstrap_cmd(["--fd", str(fd), *server_args]),
@@ -995,9 +1038,16 @@ class SingularityEnvironment(BaseEnvironment):
         # (/root under --fakeroot); --scratch puts an empty directory over that path, the
         # host home itself is never mounted.
         self._remove_scratch_dir()
+        if self._scratch_base:
+            Path(self._scratch_base).mkdir(parents=True, exist_ok=True)
         self._scratch_dir = Path(tempfile.mkdtemp(prefix="singularity_scratch_", dir=self._scratch_base))
         container_home = "/root" if self._fakeroot else pwd.getpwuid(os.getuid()).pw_dir
         scratch_args = ["-W", str(self._scratch_dir), "--scratch", "/tmp", "--scratch", container_home]
+        # [CUSTOM] singularity_scratch_workdir: the workdir out of the 64 MiB overlay as well.
+        workdir = Path(self._workdir)
+        if self._scratch_workdir and workdir != Path("/"):
+            if not any(workdir.is_relative_to(p) for p in (Path("/tmp"), Path(container_home))):
+                scratch_args += ["--scratch", self._workdir]
         return [
             *no_mount_args,
             "--pwd",
@@ -1034,7 +1084,7 @@ class SingularityEnvironment(BaseEnvironment):
         ]
 
     def _remove_scratch_dir(self) -> None:
-        """[CUSTOM] Delete this container's scratch directory (its /tmp and $HOME)."""
+        """[CUSTOM] Delete this container's scratch directory (its /tmp, $HOME and maybe workdir)."""
         if self._scratch_dir is not None:
             shutil.rmtree(self._scratch_dir, ignore_errors=True)
             self._scratch_dir = None
