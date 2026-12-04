@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 from asyncio import Semaphore, get_running_loop
 from time import time
 from typing import Any, Dict, List, Literal, Optional, Union
@@ -45,6 +46,16 @@ class CompCodingResourcesServerConfig(BaseResourcesServerConfig):
     unit_test_timeout_secs: int
     debug: bool
     reasoning_format_penalty: float = -0.2
+    # Opt-in scorer fixes (off by default: rewards are unchanged unless enabled).
+    # token_compare: stdin/stdout answers match when their whitespace-separated tokens match,
+    # however they are split into lines (Codeforces' default checker).
+    token_compare: bool = False
+    # float_tolerance: reals match within the row's `float_tol` (abs or rel, taken from the
+    # statement by the data pipeline) or, without one, at the expected value's printed precision.
+    float_tolerance: bool = False
+    # retry_runner_failure: when the test process dies or hits the global timeout without
+    # reporting any result, run the tests once more before scoring 0.
+    retry_runner_failure: bool = False
 
 
 # ----------------------------
@@ -66,6 +77,9 @@ class UnitTests(BaseModel):
     # that accept any valid answer. An output equal to the expected one always passes.
     checker: Literal["exact", "unordered_lines", "unordered_tokens", "custom"] = "exact"
     checker_code: Optional[str] = None
+    # Absolute-or-relative tolerance for real-valued answers, from the statement. Used only
+    # when the server runs with float_tolerance on.
+    float_tol: Optional[float] = None
 
 
 class CompCodingRunRequest(BaseRunRequest):
@@ -84,6 +98,9 @@ class CompCodingVerifyResponse(BaseVerifyResponse):
     unit_tests_time_taken: Optional[float] = None
     reasoning_format_violation_rate: float = 0.0
     difficulty: Optional[str] = None
+    # True when the test runner itself failed (process died or global timeout with no result),
+    # so reward 0 does not mean the code is wrong. Set whether or not retries are enabled.
+    verifier_error: Optional[bool] = None
 
 
 # ----------------------------
@@ -208,15 +225,31 @@ class CompCodingResourcesServer(SimpleResourcesServer):
             # We can directly measure here since we are inside the semaphore.
             start_time = time()
 
+            input_output = tests.model_dump()
+            # Server-level comparator flags travel with the tests; only added when on, so the
+            # payload is unchanged with the flags off.
+            for flag in ("token_compare", "float_tolerance"):
+                if getattr(self.config, flag):
+                    input_output[flag] = True
+
             task_args = (
-                {"input_output": tests.model_dump_json()},  # sample
+                {"input_output": json.dumps(input_output)},  # sample
                 code,  # generation
                 self.config.unit_test_timeout_secs,  # timeout
                 self.config.debug,  # debug
             )
 
-            future = check_correctness_remote.remote(*task_args)
-            result, metadata = await loop.run_in_executor(None, ray.get, future)
+            attempts = 2 if self.config.retry_runner_failure else 1
+            for attempt in range(attempts):
+                future = check_correctness_remote.remote(*task_args)
+                result, metadata = await loop.run_in_executor(None, ray.get, future)
+                runner_failure = runner_failure_kind(metadata)
+                if runner_failure is None:
+                    break
+                print(
+                    f"[code_gen] test runner failure ({runner_failure}), attempt {attempt + 1}/{attempts}",
+                    flush=True,
+                )
 
             unit_tests_time_taken = time() - start_time
 
@@ -236,7 +269,16 @@ class CompCodingResourcesServer(SimpleResourcesServer):
             unit_tests_time_taken=unit_tests_time_taken,
             reasoning_format_violation_rate=1.0 if has_violation else 0.0,
             difficulty=difficulty,
+            verifier_error=True if runner_failure is not None else None,
         )
+
+
+def runner_failure_kind(metadata) -> Optional[str]:
+    """"process_died" / "global_timeout" when check_correctness got no result from the test
+    process, else None (compile errors, wrong answers and per-test timeouts report normally)."""
+    if isinstance(metadata, dict):
+        return metadata.get("runner_failure")
+    return None
 
 
 def all_tests_passed(result) -> bool:
