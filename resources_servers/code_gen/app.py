@@ -15,7 +15,7 @@
 
 from asyncio import Semaphore, get_running_loop
 from time import time
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Literal, Optional, Union
 
 import ray
 from lcb_integration.compute_code_generation_metrics import check_correctness_remote
@@ -59,6 +59,13 @@ class UnitTests(BaseModel):
     fn_name: Optional[str] = None
     # stdin problems whose statement accepts the answer in any letter case.
     case_insensitive: bool = False
+    # How an output is compared with the expected one. "exact" is the historical rule.
+    # "unordered_lines": output lines may come in any order; "unordered_tokens": tokens within
+    # each line may come in any order (call-based: list elements in any order for both).
+    # "custom": `checker_code` defines check(input, output, expected) -> bool, for statements
+    # that accept any valid answer. An output equal to the expected one always passes.
+    checker: Literal["exact", "unordered_lines", "unordered_tokens", "custom"] = "exact"
+    checker_code: Optional[str] = None
 
 
 class CompCodingRunRequest(BaseRunRequest):
