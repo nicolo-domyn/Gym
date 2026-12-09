@@ -15,6 +15,8 @@
 import ast
 import faulthandler
 import json
+import math
+import os
 import platform
 
 # to run the solution files we're using a timing based approach
@@ -34,9 +36,6 @@ from types import ModuleType
 
 # used for testing the code that reads from input
 from unittest.mock import mock_open, patch
-
-import math
-import os
 
 import numpy as np
 
