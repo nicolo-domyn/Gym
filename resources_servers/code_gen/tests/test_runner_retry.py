@@ -19,6 +19,7 @@ from resources_servers.code_gen.app import (
     CompCodingVerifyRequest,
 )
 
+
 DIED = ([-1], {"runner_failure": "process_died", "exitcode": -9, "error_code": -1})
 PASS = ([True], {"execution time": 0.01})
 
