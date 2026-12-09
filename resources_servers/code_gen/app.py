@@ -46,16 +46,18 @@ class CompCodingResourcesServerConfig(BaseResourcesServerConfig):
     unit_test_timeout_secs: int
     debug: bool
     reasoning_format_penalty: float = -0.2
-    # Opt-in scorer fixes (off by default: rewards are unchanged unless enabled).
+    # Scorer fixes. A row's own checker and its `float_tol` (the tolerance its statement states) always
+    # apply. The two relaxed comparators below are opt-in: they accept answers the statement does not
+    # explicitly allow.
     # token_compare: stdin/stdout answers match when their whitespace-separated tokens match,
     # however they are split into lines (Codeforces' default checker).
     token_compare: bool = False
-    # float_tolerance: reals match within the row's `float_tol` (abs or rel, taken from the
-    # statement by the data pipeline) or, without one, at the expected value's printed precision.
+    # float_tolerance: rows without a `float_tol` also accept reals that agree with the expected value
+    # at its printed precision.
     float_tolerance: bool = False
-    # retry_runner_failure: when the test process dies or hits the global timeout without
-    # reporting any result, run the tests once more before scoring 0.
-    retry_runner_failure: bool = False
+    # retry_runner_failure (on by default; false restores the old scoring): when the test process dies
+    # or hits the global timeout without reporting any result, run the tests once more before scoring 0.
+    retry_runner_failure: bool = True
 
 
 # ----------------------------
@@ -77,8 +79,7 @@ class UnitTests(BaseModel):
     # that accept any valid answer. An output equal to the expected one always passes.
     checker: Literal["exact", "unordered_lines", "unordered_tokens", "custom"] = "exact"
     checker_code: Optional[str] = None
-    # Absolute-or-relative tolerance for real-valued answers, from the statement. Used only
-    # when the server runs with float_tolerance on.
+    # Absolute-or-relative tolerance for real-valued answers, from the statement. Always applied.
     float_tol: Optional[float] = None
 
 
