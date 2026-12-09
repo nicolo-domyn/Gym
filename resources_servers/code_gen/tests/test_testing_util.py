@@ -115,3 +115,130 @@ def test_case_insensitive_flag():
     code = "print('yes')"
     assert grade_stdio(code, [""], ["YES"], timeout=5)[0] == [-2]
     assert grade_stdio(code, [""], ["YES"], timeout=5, case_insensitive=True)[0] == [True]
+
+
+def test_checker_default_is_exact():
+    code = "print('2 1')"
+    assert grade_stdio(code, [""], ["1 2"], timeout=5)[0] == [-2]
+    assert grade_call_based("def f(x):\n    return [2, 1]", ["0"], ["[1, 2]"], "f", timeout=5)[0] == [False]
+
+
+def test_checker_unordered_tokens():
+    code = "print('4 2')\nprint('3')"
+    assert grade_stdio(code, [""], ["2 4\n3"], timeout=5, checker="unordered_tokens")[0] == [True]
+    # a wrong value is still rejected, and lines stay in order
+    assert grade_stdio(code, [""], ["2 5\n3"], timeout=5, checker="unordered_tokens")[0] == [-2]
+    assert grade_stdio(code, [""], ["3\n2 4"], timeout=5, checker="unordered_tokens")[0] == [-2]
+
+
+def test_checker_unordered_lines():
+    code = "print('2 1')\nprint('0 1')\nprint('0 -1')"
+    expected = "0 -1\n0 1\n2 1"
+    assert grade_stdio(code, [""], [expected], timeout=5)[0] == [-2]
+    assert grade_stdio(code, [""], [expected], timeout=5, checker="unordered_lines")[0] == [True]
+    assert grade_stdio(code, [""], ["0 -1\n0 1\n2 2"], timeout=5, checker="unordered_lines")[0] == [-2]
+    assert grade_stdio(code, [""], ["0 -1\n0 1"], timeout=5, checker="unordered_lines")[0] == [-2]
+
+
+def test_checker_unordered_call_based():
+    code = "def f(x):\n    return [[2, 1], [0, 1]]"
+    assert grade_call_based(code, ["0"], ["[[0, 1], [2, 1]]"], "f", timeout=5, checker="unordered_lines")[0] == [True]
+    assert grade_call_based(code, ["0"], ["[[0, 1], [2, 2]]"], "f", timeout=5, checker="unordered_lines")[0] == [False]
+
+
+CHECK_PERMUTATION = """
+def check(input, output, expected):
+    n = int(input.split()[0])
+    return sorted(int(t) for t in output.split()) == list(range(1, n + 1))
+"""
+
+
+def test_checker_custom():
+    code = "print('3 1 2')"
+    kw = dict(timeout=5, checker="custom", checker_code=CHECK_PERMUTATION)
+    assert grade_stdio(code, ["3"], ["1 2 3"], **kw)[0] == [True]
+    assert grade_stdio("print('3 1 1')", ["3"], ["1 2 3"], **kw)[0] == [-2]
+    # an output equal to the expected one passes even if the checker is broken or missing
+    assert grade_stdio("print('1 2 3')", ["3"], ["1 2 3"], timeout=5, checker="custom", checker_code="syntax error(")[0] == [True]
+    # a checker that raises, loops or returns a truthy non-bool rejects
+    assert grade_stdio(code, ["3"], ["1 2 3"], timeout=5, checker="custom", checker_code="def check(i, o, e):\n    raise ValueError")[0] == [-2]
+    assert grade_stdio(code, ["3"], ["1 2 3"], timeout=5, checker="custom", checker_code="def check(i, o, e):\n    return 1")[0] == [-2]
+    assert grade_stdio(code, ["3"], ["1 2 3"], timeout=1, checker="custom", checker_code="def check(i, o, e):\n    while True:\n        pass")[0] == [-2]
+
+
+# ---- relaxed comparators: the row's float_tol (always) and token_compare / float_tolerance (opt-in flags) ----
+
+
+def test_token_compare_accepts_other_line_layout():
+    code = "print('1 2 3')"
+    # off (default): one line vs three lines is a wrong answer, as before
+    assert grade_stdio(code, [""], ["1\n2\n3"], timeout=5)[0] == [-2]
+    assert grade_stdio(code, [""], ["1\n2\n3"], timeout=5, token_compare=True)[0] == [True]
+    # same line count, tokens split differently across lines
+    code2 = "print('1')\nprint('2 3')"
+    assert grade_stdio(code2, [""], ["1 2\n3"], timeout=5)[0] == [-2]
+    assert grade_stdio(code2, [""], ["1 2\n3"], timeout=5, token_compare=True)[0] == [True]
+
+
+def test_token_compare_still_rejects_wrong_or_reordered_tokens():
+    code = "print('1 3 2')"
+    assert grade_stdio(code, [""], ["1\n2\n3"], timeout=5, token_compare=True)[0] == [-2]
+    assert grade_stdio("print('1 2')", [""], ["1\n2\n3"], timeout=5, token_compare=True)[0] == [-2]
+    # letter case only when the row allows it
+    assert grade_stdio("print('yes no')", [""], ["YES\nNO"], timeout=5, token_compare=True)[0] == [-2]
+    assert grade_stdio(
+        "print('yes no')", [""], ["YES\nNO"], timeout=5, token_compare=True, case_insensitive=True
+    )[0] == [True]
+
+
+def test_token_compare_keeps_error_message_when_rejected():
+    res, meta = grade_stdio("print('1 2')", [""], ["1\n3"], timeout=5, token_compare=True)
+    assert res == [-2] and meta["error_message"] == "Wrong answer: mismatched output length"
+
+
+@pytest.mark.parametrize(
+    "printed, expected, float_tol, ok_off, ok_on",
+    [
+        ("0.285714", "0.28571", None, False, True),  # expected printed with fewer decimals (rounded)
+        ("0.285719", "0.28571", None, False, True),  # truncated expected
+        ("0.28581", "0.28571", None, False, False),  # differs at the printed precision
+        ("1.0001", "1.0", 1e-3, True, True),  # row tolerance from the statement: applied without the flag
+        ("1.01", "1.0", 1e-3, False, False),  # outside the row tolerance
+        ("1000.5", "1000.0", 1e-3, True, True),  # relative
+        ("3", "4", 1.0, False, False),  # integers stay exact
+        ("0.4000000001", "0.4", None, True, True),  # the default 1e-6 rule is unchanged
+        ("1" + "0" * 40 + ".5", "0." + "1" * 40, None, False, False),  # quantize overflow rejects, no crash
+    ],
+)
+def test_float_tolerance(printed, expected, float_tol, ok_off, ok_on):
+    code = f"print('{printed}')"
+    off = grade_stdio(code, [""], [expected], timeout=5, float_tol=float_tol)[0]
+    on = grade_stdio(code, [""], [expected], timeout=5, float_tolerance=True, float_tol=float_tol)[0]
+    assert off == ([True] if ok_off else [-2])
+    assert on == ([True] if ok_on else [-2])
+
+
+def test_float_tolerance_needs_line_layout_without_token_compare():
+    code = "print('0.285714 1')"
+    assert grade_stdio(code, [""], ["0.28571\n1"], timeout=5, float_tolerance=True)[0] == [-2]
+    assert grade_stdio(code, [""], ["0.28571\n1"], timeout=5, float_tolerance=True, token_compare=True)[0] == [True]
+
+
+# ---- runner failure: no result from the test process ----
+
+
+def test_runner_failure_is_reported_in_metadata():
+    from resources_servers.code_gen.app import runner_failure_kind
+    from resources_servers.code_gen.lcb_integration.compute_code_generation_metrics import check_correctness
+
+    sample = {"input_output": json.dumps({"inputs": ["", ""], "outputs": ["1", "1"], "fn_name": None})}
+    # the test process ends before it can report (as when it is killed): process_died
+    res, meta = check_correctness(sample, "import os\nos._exit(3)", 2, debug=False)
+    assert res == [-1, -1]
+    assert runner_failure_kind(meta) == "process_died"
+    # a normal wrong answer is not a runner failure
+    res, meta = check_correctness(sample, "print(2)", 2, debug=False)
+    assert res == [-2] and runner_failure_kind(meta) is None
+    # a compile error is not a runner failure either
+    res, meta = check_correctness(sample, "def (:", 2, debug=False)
+    assert runner_failure_kind(meta) is None

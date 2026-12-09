@@ -143,7 +143,10 @@ def prompt_forbids_code_fence(responses_create_params: Any) -> bool:
 
 class StructuredOutputsResourcesServerConfig(BaseResourcesServerConfig):
     xml_coerce_types: bool = True
-    # [CUSTOM] Opt-in fixes from the 2026-12 code+IF environment audit; all off by default (old behaviour).
+    # [CUSTOM] Fixes from the 2026-12 code+IF environment audit. honor_nullable and yaml_core_schema are on by default
+    # (false restores the old grading); keep_schema_required is opt-in, because upstream grades strictly by design
+    # (every property required, as tests/test_app.py checks). With honor_nullable on, strictify always takes the
+    # corrected walk, which no longer corrupts a schema with a property named "properties".
     # keep_schema_required: grade against the `required` lists of the schema the prompt shows. strictify_schema
     # used to make every property required, so leaving out a field the prompt marks optional scored 0 (2,237 of
     # 4,131 SO rows have optional fields). additionalProperties is still set to false. Also stops strictify from
@@ -151,10 +154,10 @@ class StructuredOutputsResourcesServerConfig(BaseResourcesServerConfig):
     keep_schema_required: bool = False
     # honor_nullable: OAS 3.0 `nullable: true` (also the string "true") allows null. The validator is OAS 3.1,
     # which ignores `nullable`, so a schema the prompt shows as nullable rejected null.
-    honor_nullable: bool = False
+    honor_nullable: bool = True
     # yaml_core_schema: parse YAML with YAML 1.2 core rules. yaml.safe_load is YAML 1.1: an unquoted date
     # becomes a date object, `15:00` the integer 900 and `yes` a boolean, so `type: string` fails.
-    yaml_core_schema: bool = False
+    yaml_core_schema: bool = True
 
 
 class SchemaType(StrEnum):
