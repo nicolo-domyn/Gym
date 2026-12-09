@@ -359,9 +359,9 @@ def _token_match(pred: str, gt: str, case_insensitive: bool, float_tolerance: bo
     """One output token against the expected one, for the relaxed comparators below.
 
     Same rules as the line comparison (exact, letter case when the row allows it, decimal
-    equality, reals within FLOAT_TOL), plus, with `float_tolerance`, the row's own `float_tol`
-    (absolute or relative) or, without one, agreement at the expected token's printed precision
-    (expected "0.28571" accepts "0.285714": rounded or truncated to 5 decimals).
+    equality, reals within FLOAT_TOL), plus the row's own `float_tol` (absolute or relative, from
+    the statement) or, without one and only with `float_tolerance`, agreement at the expected
+    token's printed precision (expected "0.28571" accepts "0.285714": rounded or truncated to 5 decimals).
     """
     if pred == gt or (case_insensitive and pred.lower() == gt.lower()):
         return True
@@ -378,10 +378,10 @@ def _token_match(pred: str, gt: str, case_insensitive: bool, float_tolerance: bo
         return False
     if _floats_close(float(dp), float(dg)):
         return True
-    if not float_tolerance:
-        return False
     if float_tol is not None:
         return abs(float(dp) - float(dg)) <= float_tol * max(1.0, abs(float(dg)))
+    if not float_tolerance:
+        return False
     if "." in gt and not any(c in gt for c in "eE"):
         quantum = Decimal(1).scaleb(-len(gt.split(".", 1)[1]))
         try:
@@ -401,7 +401,7 @@ def relaxed_stdout_match(
     float_tolerance: bool = False,
     float_tol: float | None = None,
 ) -> bool:
-    """Opt-in fallback after the line-by-line comparison rejected an output.
+    """Fallback after the line-by-line comparison rejected an output (row float_tol or the opt-in flags).
 
     token_compare: compare the whitespace-separated tokens of the whole output, ignoring how
     they are split into lines (the Codeforces default checker). Otherwise the line structure
@@ -622,7 +622,7 @@ def grade_stdio(
 ):
     # Built before the candidate code is compiled or run.
     check_fn = compile_checker(checker_code) if checker == "custom" else None
-    relaxed = token_compare or float_tolerance
+    relaxed = token_compare or float_tolerance or float_tol is not None
 
     ## runtime doesn't interact well with __name__ == '__main__'
     code = clean_if_name(code)

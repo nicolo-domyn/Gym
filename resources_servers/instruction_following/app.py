@@ -48,10 +48,10 @@ MAX_CONCURRENT_CHECKS = 16
 
 
 class InstructionFollowingResourcesServerConfig(BaseResourcesServerConfig):
-    # [CUSTOM] 2026-12 code+IF environment audit; off by default (old behaviour). Grade the instructions listed in
+    # [CUSTOM] 2026-12 code+IF environment audit; on by default (false restores the old checkers). Grade the instructions listed in
     # fixed_instructions.FIXED_INSTRUCTION_DICT with checkers that follow their prompt text (lowercase_counting,
     # count_unique, keyword_specific_position, word_once, nth_paragraph_first_word, english_capital).
-    fixed_checkers: bool = False
+    fixed_checkers: bool = True
 
 
 class InstructionFollowingRunRequest(BaseRunRequest):

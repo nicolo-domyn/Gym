@@ -315,7 +315,7 @@ def _verify(client: TestClient, unit_tests: dict, code: str) -> CompCodingVerify
 
 
 class TestScorerFixesEndToEnd:
-    """The opt-in fixes through /verify: row fields (checker, float_tol) and server flags."""
+    """The scorer fixes through /verify: row fields (checker, float_tol, always on) and the opt-in flags."""
 
     @pytest.fixture(scope="class")
     def clients(self) -> Generator[tuple[TestClient, TestClient], None, None]:
@@ -363,18 +363,25 @@ class TestScorerFixesEndToEnd:
         assert _verify(on, tests, code).reward == 1.0
         assert _verify(on, tests, "print(1, 2)").reward == 0.0
 
-    def test_float_tolerance_uses_the_rows_tolerance_only_when_on(self, clients) -> None:
+    def test_rows_float_tol_always_applies(self, clients) -> None:
+        for client in clients:
+            tests = {"inputs": ["1\n"], "outputs": ["0.333333\n"], "float_tol": 1e-4}
+            assert _verify(client, tests, "print(0.33335)").reward == 1.0
+            assert _verify(client, tests, "print(0.3337)").reward == 0.0
+
+    def test_printed_precision_only_with_float_tolerance(self, clients) -> None:
         off, on = clients
-        tests = {"inputs": ["1\n"], "outputs": ["0.333333\n"], "float_tol": 1e-4}
-        assert _verify(off, tests, "print(0.33335)").reward == 0.0
-        assert _verify(on, tests, "print(0.33335)").reward == 1.0
-        assert _verify(on, tests, "print(0.3337)").reward == 0.0
+        tests = {"inputs": ["1\n"], "outputs": ["0.28571\n"]}
+        assert _verify(off, tests, "print(0.285714)").reward == 0.0
+        assert _verify(on, tests, "print(0.285714)").reward == 1.0
+        assert _verify(on, tests, "print(0.28581)").reward == 0.0
 
     def test_crashed_runner_is_flagged(self, clients) -> None:
-        _, on = clients
-        res = _verify(on, {"inputs": ["1\n"], "outputs": ["1\n"]}, "import ctypes\nctypes.string_at(0)")
-        assert res.reward == 0.0
-        assert res.verifier_error is True
+        # retried by default; a program that always crashes still scores 0, marked as a verifier error
+        for client in clients:
+            res = _verify(client, {"inputs": ["1\n"], "outputs": ["1\n"]}, "import ctypes\nctypes.string_at(0)")
+            assert res.reward == 0.0
+            assert res.verifier_error is True
 
 
 class TestComputeMetrics:

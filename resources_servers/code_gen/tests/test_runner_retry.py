@@ -89,13 +89,15 @@ def fake(monkeypatch):
 
 async def test_runner_failure_without_retry_is_flagged(fake):
     f = fake([DIED, PASS])
-    res = await make_server().verify(request())
+    res = await make_server(retry_runner_failure=False).verify(request())
     assert res.reward == 0.0 and res.verifier_error is True and len(f.payloads) == 1
 
 
-async def test_runner_failure_is_retried_once(fake):
+@pytest.mark.parametrize("flags", [{}, {"retry_runner_failure": True}])
+async def test_runner_failure_is_retried_once(fake, flags):
+    # retried by default
     f = fake([DIED, PASS])
-    res = await make_server(retry_runner_failure=True).verify(request())
+    res = await make_server(**flags).verify(request())
     assert res.reward == 1.0 and res.verifier_error is None and len(f.payloads) == 2
 
 
