@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Domyn. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """[CUSTOM-SWESMITH-HIDE-HISTORY 2026-12-10] Stop SWE-smith tasks from leaking their answer.
 
 patch_openhands_swesmith_dataset_type.py builds a SWE-smith task by `git apply`-ing the

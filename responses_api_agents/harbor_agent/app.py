@@ -98,8 +98,8 @@ class HarborAgentConfig(BaseResponsesAPIAgentConfig):
     harbor_jobs_dir: str = "jobs"
     # [CUSTOM] Base directory for this agent's own per-rollout result dumps (see
     # _get_results_output_dir below) -- None preserves the original Path.cwd()-relative
-    # behavior. Set both this and harbor_jobs_dir to absolute paths in our own 
-    # harbor_agent.yaml so future runs keep real, inspectable per-rollout verifier 
+    # behavior. Set both this and harbor_jobs_dir to absolute paths in our own
+    # harbor_agent.yaml so future runs keep real, inspectable per-rollout verifier
     # output (reward, verifier_result, full trajectory) instead of only ever seeing the
     # aggregate reward number.
     harbor_results_dir: Optional[str] = None

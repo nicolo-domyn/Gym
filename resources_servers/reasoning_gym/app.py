@@ -36,6 +36,7 @@ from nemo_gym.base_resources_server import (
 from nemo_gym.sandbox_launcher import ensure_sandbox
 from nemo_gym.server_utils import SESSION_ID_KEY
 
+
 logger = logging.getLogger(__name__)
 
 # [CUSTOM-REASONING-GYM-SCORING 2026-11-27] Answer extraction and normalization helpers, see
@@ -215,7 +216,7 @@ class ReasoningGymResourcesServerConfig(BaseResourcesServerConfig):
     sandbox_venv_path: str = ""
 
     # [CUSTOM-REASONING-GYM-SANDBOX-PROXY 2026-10-23] local_sandbox_server.py was a bare
-    # single-threaded `app.run(port=6000)` -- it served exactly one request at a time. 
+    # single-threaded `app.run(port=6000)` -- it served exactly one request at a time.
     # Under concurrent load, excess connections got dropped with
     # "Server disconnected without sending a response" (httpcore.RemoteProtocolError)
     # instead of queued. Two fixes combined:

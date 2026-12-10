@@ -175,7 +175,9 @@ class TestApp:
     async def test_execute_tool_dispatches_and_tracks_timing(self, server) -> None:
         """execute_tool() should dispatch to the ToolManager and record per-session timing."""
         server.tool_manager = MagicMock()
-        server.tool_manager.execute_tool = AsyncMock(return_value=json.dumps({"process_status": "completed", "stdout": "4\n"}))
+        server.tool_manager.execute_tool = AsyncMock(
+            return_value=json.dumps({"process_status": "completed", "stdout": "4\n"})
+        )
         server._tool_name_map = {"stateful_python_code_exec": "stateful_python_code_exec"}
 
         request = _FakeRequest(session={SESSION_ID_KEY: "test-session"}, body={"code": "print(2+2)"})
@@ -529,7 +531,9 @@ class TestScoring:
         number_rows = [line for line in entry["answer"].splitlines() if any(c.isdigit() for c in line)]
         compact = "\n".join(" ".join(c for c in line if c.isdigit()) for line in number_rows)
         for answer in (entry["answer"], compact, f"```\n{compact}\n```"):
-            result, _ = await self._verify(self._server(), "futoshiki", [_message(f"<answer>{answer}</answer>")], entry)
+            result, _ = await self._verify(
+                self._server(), "futoshiki", [_message(f"<answer>{answer}</answer>")], entry
+            )
             assert result.reward == 1.0, answer
 
     @pytest.mark.asyncio
@@ -540,7 +544,9 @@ class TestScoring:
         first, second = compact[0], compact[2]
         swapped = second + compact[1] + first + compact[3:]
         for answer in (swapped, f"{compact}\nor maybe\n{swapped}", f"{compact}\nI am not sure about row 2"):
-            result, _ = await self._verify(self._server(), "futoshiki", [_message(f"<answer>{answer}</answer>")], entry)
+            result, _ = await self._verify(
+                self._server(), "futoshiki", [_message(f"<answer>{answer}</answer>")], entry
+            )
             assert result.reward == 0.0, answer
 
     @pytest.mark.asyncio

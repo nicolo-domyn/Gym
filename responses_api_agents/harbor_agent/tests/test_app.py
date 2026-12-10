@@ -727,7 +727,6 @@ class TestMergeMessageAndReasoning:
         assert HarborAgentUtils._merge_message_and_reasoning("answer", "") == "answer"
 
 
-
 class TestInfraFailureReason:
     """[CUSTOM-HARBOR-MASK-INFRA] Which trials are masked from training."""
 

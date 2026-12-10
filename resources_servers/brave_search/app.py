@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Domyn. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """
 Brave Search Resources Server.
 
@@ -66,8 +68,8 @@ def _load_rate_limiter_class() -> type:
     package.
 
     This resources server builds its own isolated venv and has no normal import path to
-    `nemo_rl`. We  deliberately do not do `import nemo_rl.utils.rate_limiter` (even 
-    with `nemo_rl` on `sys.path`): importing the `nemo_rl` package runs 
+    `nemo_rl`. We  deliberately do not do `import nemo_rl.utils.rate_limiter` (even
+    with `nemo_rl` on `sys.path`): importing the `nemo_rl` package runs
     `nemo_rl/__init__.py`'s module-level side effects (reconfiguring the root logger via
     `logging.basicConfig()`, a container fingerprint check, a nsight.py patch, etc.), none
     of which this process has any reason to inherit.

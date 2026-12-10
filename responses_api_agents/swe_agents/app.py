@@ -128,10 +128,10 @@ class SWEBenchWrapperConfig(BaseResponsesAPIAgentConfig):
 
     # [CUSTOM-VM-SIDECAR 2026-10-27] SWE-Gym/R2E-Gym/SWE-smith/SWE-rebench-V1/SWE-rebench-V2
     # images are built with root-owned content. To circumvent this, run them from inside a VM,
-    # where we are root. 
+    # where we are root.
     # In detail,the  apptainer command is run inside a per-node QEMU/KVM VM sidecar (see
     # nemo_gym/vm_launcher.py). We only create one persistent VM per node, shared across every
-    # rollout happening in that node -- see vm_launcher.py's module docstring for the full 
+    # rollout happening in that node -- see vm_launcher.py's module docstring for the full
     # lifecycle description of the VM.
     vm_golden_image_dir: Optional[str] = Field(
         default=None,
@@ -707,7 +707,7 @@ EVAL_HARNESS_COMMIT={eval_harness_commit} \\
             f'date +"%s.%N" > {self.config.final_eval_apptainer_spinup_timestamp_mounted_fpath} && '
             f"{self._get_command_sleep_until_predictions_file()} && "
             # [CUSTOM-R2EGYM-EVAL-BASECOMMIT 2026-10-11] the vendored
-            # src/r2egym/agenthub/run/run_local_evaluation.py never resets /testbed 
+            # src/r2egym/agenthub/run/run_local_evaluation.py never resets /testbed
             # itself -- it applies the model's patch via a plain `git apply` against
             # whatever commit the container already is on. Unlike agent mode, eval mode
             # never invokes that harness at all, so /testbed was left at the base image's raw
@@ -722,7 +722,7 @@ EVAL_HARNESS_COMMIT={eval_harness_commit} \\
             # pattern: `${TMPDIR:-/tmp}` picks up `_build_apptainer_command`'s real, Lustre-backed
             # scratch dir instead of silently overwriting its `-H`-provided $HOME with a fresh dir
             # back on the tiny 64MB overlay.
-            f"export HOME=$(mktemp -d \"${{TMPDIR:-/tmp}}/r2egym_eval_home.XXXXXX\") && "
+            f'export HOME=$(mktemp -d "${{TMPDIR:-/tmp}}/r2egym_eval_home.XXXXXX") && '
             f"cd /testbed && git config --global --add safe.directory '*' && "
             f"git reset --hard && git checkout --detach "
             f"$(git rev-parse --verify {base_commit}^{{commit}}) && "
@@ -767,7 +767,7 @@ class SWESmithDatasetProcessor(BaseDatasetHarnessProcessor):
         # validated against (was "HEAD"): an un-pinned upstream move could silently change
         # swesmith/profiles/cpp.py's layout (see _is_native_cpp_or_c_profile in
         # swesmith_eval_driver.py) or grading behavior without us noticing.
-        eval_harness_commit = "9b74ac08118a85c39c356802f7961893af73e07f"
+        eval_harness_commit = "9b74ac08118a85c39c356802f7961893af73e07f"  # pragma: allowlist secret
 
         setup_dir = self.parent_dir / "swe_swesmith_setup"
 
@@ -1204,9 +1204,7 @@ printf '{{"_test_completed": true, "exit_code": %d}}\\n' $TEST_EXIT \
         # of whether `git apply` actually succeeded. Read the real exit code the eval script
         # records (get_run_command's PATCH_APPLY_RC); a missing file counts as a failed apply.
         patch_apply_rc_path = report_path.parent / "patch_apply_rc"
-        patch_successfully_applied = (
-            patch_apply_rc_path.exists() and patch_apply_rc_path.read_text().strip() == "0"
-        )
+        patch_successfully_applied = patch_apply_rc_path.exists() and patch_apply_rc_path.read_text().strip() == "0"
 
         instance_id = self.config.instance_id
         instance_dict = json.loads(self.config.problem_info["instance_dict"])
@@ -1443,9 +1441,9 @@ class OpenHandsHarnessProcessor(BaseDatasetHarnessProcessor):
 
             # [CUSTOM-OPENHANDS-VENV-CHECK 2026-10-14] Previously just checked that
             # .venv/bin/python exists. Howevr an interrupted `poetry install` left `python`
-            # present but other dependencies not available, causing `ModuleNotFoundError` 
+            # present but other dependencies not available, causing `ModuleNotFoundError`
             # when importing inside OpenHands.
-            # Mirrors the real-import-check pattern 
+            # Mirrors the real-import-check pattern
             # R2EGymDatasetProcessor/SWESmithDatasetProcessor.setup() already use above.
             # [CUSTOM-OPENHANDS-VENV-CHECK-PPTX 2026-10-15] Added `pptx` after another
             # `ModuleNotFoundError`. Fixed by adding a second `poetry install` pass in
@@ -1591,7 +1589,7 @@ AGENT_FRAMEWORK_COMMIT={self.config.agent_framework_commit} \\
             crypto_fix_cmd = (
                 # [CUSTOM-TMPDIR-SCRATCH 2026-10-19] ${TMPDIR:-/tmp}, not a literal /tmp -- same
                 # overlay-size reasoning as OpenHandsHarnessProcessor's/R2E-Gym's HOME fixes above.
-                "_crypto_fix_dir=$(mktemp -d \"${TMPDIR:-/tmp}/crypto_fix_XXXXXX\") && "
+                '_crypto_fix_dir=$(mktemp -d "${TMPDIR:-/tmp}/crypto_fix_XXXXXX") && '
                 "/openhands_setup/OpenHands/.venv/bin/python -m pip install "
                 "    --target=$_crypto_fix_dir "
                 "    --index-url https://pypi.org/simple "
@@ -1625,7 +1623,7 @@ AGENT_FRAMEWORK_COMMIT={self.config.agent_framework_commit} \\
             # Our apptainer invocation uses --cleanenv, so $USER is unset inside the container.
             # OpenHands' LocalRuntime (openhands/runtime/utils/command.py) falls back to the
             # hardcoded username "root" whenever override_username/$USER/$RUNTIME_USERNAME are
-            # all unset. Since we e have no root privileges here (no --fakeroot available in 
+            # all unset. Since we e have no root privileges here (no --fakeroot available in
             # Leonardo), this breaks things. SU_TO_USER=false is OpenHands' flag to avoid using
             # root-privilege commands such as `su`.
             "export SU_TO_USER=false && "
@@ -1653,7 +1651,7 @@ AGENT_FRAMEWORK_COMMIT={self.config.agent_framework_commit} \\
             f"export NEMO_GYM_CONFIG_DICT={self.config.ng_global_config_dict_str} && "
             f"export NEMO_GYM_MODEL_SERVER_NAME={self.config.model_server_name} &&"
             # [CUSTOM-CONTEXT-OVERFLOW-PREFLIGHT 2026-10-11] see the field docstring on
-            # SWEBenchWrapperConfig.max_model_len above for the usage of 
+            # SWEBenchWrapperConfig.max_model_len above for the usage of
             # NEMO_GYM_MAX_MODEL_LEN and NEMO_GYM_PREFLIGHT_HEADROOM_TOKENS.
             f"export NEMO_GYM_MAX_MODEL_LEN={self.config.max_model_len or ''} &&"
             f"export NEMO_GYM_PREFLIGHT_HEADROOM_TOKENS={self.config.preflight_headroom_tokens} &&"
@@ -1739,7 +1737,7 @@ def _classify_agent_error(err: Optional[str]) -> Optional[str]:
 
 
 # [CUSTOM-R2EGYM-EVAL-ISOLATION 2026-10-09] R2E-Gym's own per-instance images ship these two
-# files baked in at image-BUILD time: they are R2E-Gym's own infra (how-to-install / 
+# files baked in at image-BUILD time: they are R2E-Gym's own infra (how-to-install /
 # how-to-run-tests helpers).
 #
 # The bug this works around: OpenHands' own patch extraction
@@ -2022,7 +2020,7 @@ class RunOpenHandsAgent(BaseModel):
                 if os.environ.get(var)
             }
             # [CUSTOM-VM-SIDECAR-BLOCKDEV 2026-10-28] Every dataset harness's own venv is imaged
-            # as a dedicated read-only block device: these can be though of as basically 
+            # as a dedicated read-only block device: these can be though of as basically
             # "pre-compiled disks" that are attached to the VM and contain all the files needed
             # for the harness to work.
             # Each image shadows ONLY its venv/.venv dir, NOT the whole setup dir.
@@ -2113,7 +2111,9 @@ class RunOpenHandsAgent(BaseModel):
             )
 
     async def _kill_active_command(self, active_command: ActiveContainerCommand) -> None:
-        await _kill_and_reap_process(active_command.process, context=f"container command for {self.config.instance_id}")
+        await _kill_and_reap_process(
+            active_command.process, context=f"container command for {self.config.instance_id}"
+        )
         active_command.log_file.close()
 
     async def process_single_datapoint(self) -> Optional[Path]:
@@ -2374,7 +2374,9 @@ def _find_sif_normalized(container_dir: str, image_stem: str) -> list[str]:
 # within it, it's genuinely D-state-stuck -- stop awaiting it (the orphan is leaked at the OS
 # level, but that's strictly better than the coroutine, its semaphore slot, and its trainer slot
 # being leaked right along with it) and let the caller treat this attempt as failed/retryable.
-async def _kill_and_reap_process(process: asyncio.subprocess.Process, context: str, grace_seconds: float = 15.0) -> bool:
+async def _kill_and_reap_process(
+    process: asyncio.subprocess.Process, context: str, grace_seconds: float = 15.0
+) -> bool:
     """Kill `process` and wait up to `grace_seconds` for it to actually exit.
 
     Returns True if the process was reaped, False if it's still alive after the grace period
@@ -2516,8 +2518,8 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
         dataset_name = data_point["dataset_name"]
 
         if isinstance(container_formatters, dict):
-            # [CUSTOM-CONTAINER-FORMATTER-DICT 2026-10-21] Assign each row to its category 
-            # via it dataset_name. Raise if the category is missing from the 
+            # [CUSTOM-CONTAINER-FORMATTER-DICT 2026-10-21] Assign each row to its category
+            # via it dataset_name. Raise if the category is missing from the
             # container_formatters dict.
             if "SWE-smith" in dataset_name:
                 category = "SWE-smith"
@@ -2633,7 +2635,7 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
                     return container_name
 
             # [CUSTOM-R2EGYM-SIFPULLKIT-NAMING 2026-10-14] Some other images are pulled
-            # and named via their own sif_slug() (e.g. "namanjain12-pillow_final-5dfe5f0f....sif"), 
+            # and named via their own sif_slug() (e.g. "namanjain12-pillow_final-5dfe5f0f....sif"),
             # NOT the "<repo>_final_<hash>.sif" convention the transform above expects.
             # Here we use another logic: strip a dotted/colon-bearing registry host, replace
             # every non [a-zA-Z0-9._-] run with a single "-", then try and match.
@@ -2701,7 +2703,7 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
     # [CUSTOM-VM-SIDECAR 2026-10-27] SWE-Gym, R2E-Gym, SWE-smith, SWE-rebench-V1, and
     # SWE-rebench-V2 now run their apptainer command inside the per-node VM sidecar as
     # real root (see nemo_gym/vm_launcher.py and _uses_vm_sidecar below), so those paths
-    # are directly writable. 
+    # are directly writable.
     # One small quirk: R2E-Gym's held-out tests (/r2e_tests) must stay invisible to the
     # AGENT, so do an explicit empty-dir bind mount in agent mode.
     def _vm_task_integrity_mount_args(
@@ -2858,9 +2860,7 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
                 if parsed_proxy_for_settings.hostname:
                     no_proxy_val_for_settings = os.environ.get("NO_PROXY") or os.environ.get("no_proxy")
                     non_proxy_hosts_for_settings = "|".join(
-                        h.strip()
-                        for h in (no_proxy_val_for_settings or "").split(",")
-                        if h.strip() and "/" not in h
+                        h.strip() for h in (no_proxy_val_for_settings or "").split(",") if h.strip() and "/" not in h
                     )
                     proxy_entries = []
                     for scheme in ("http", "https"):
@@ -2878,9 +2878,7 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
                     maven_settings_xml = (
                         '<?xml version="1.0" encoding="UTF-8"?>\n'
                         '<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0">\n'
-                        "  <proxies>"
-                        + "".join(proxy_entries)
-                        + "\n  </proxies>\n</settings>\n"
+                        "  <proxies>" + "".join(proxy_entries) + "\n  </proxies>\n</settings>\n"
                     )
                     maven_settings_path = params.persistent_dir / f"maven_settings_{command.mode}.xml"
                     maven_settings_path.write_text(maven_settings_xml)
@@ -2929,9 +2927,7 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
             workspace_dir_name = f"{instance_dict.get('repo', '')}__{instance_dict.get('version', '')}".replace(
                 "/", "__"
             )
-            container_commands.append(
-                f"mkdir -p /workspace && cp -a /testbed /workspace/{workspace_dir_name} || true"
-            )
+            container_commands.append(f"mkdir -p /workspace && cp -a /testbed /workspace/{workspace_dir_name} || true")
 
         if command.mode == "agent" and "R2E-Gym" in data_point["dataset_name"]:
             # Remove R2E-Gym test-related files.
@@ -2964,9 +2960,7 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
         # agent-mode's /r2e_tests hide mount lands here. Mode-specific fields kept (agent
         # and eval get independently-computed mounts) even though only one dataset/mode
         # combination populates them today, to avoid agent/eval cross-contamination.
-        mount_args.extend(
-            params.eval_copy_out_mount_args if command.mode == "eval" else params.copy_out_mount_args
-        )
+        mount_args.extend(params.eval_copy_out_mount_args if command.mode == "eval" else params.copy_out_mount_args)
 
         mount_args.append(f"--mount type=bind,src={dataset_path_to_mount},dst=/root/dataset/data.jsonl")
 
@@ -3033,9 +3027,7 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
                     no_proxy_val = os.environ.get("NO_PROXY") or os.environ.get("no_proxy")
                     if no_proxy_val:
                         non_proxy_hosts = "|".join(
-                            h.strip()
-                            for h in no_proxy_val.split(",")
-                            if h.strip() and "/" not in h
+                            h.strip() for h in no_proxy_val.split(",") if h.strip() and "/" not in h
                         )
                         if non_proxy_hosts:
                             proxy_props.append(f"-Dhttp.nonProxyHosts={non_proxy_hosts}")
@@ -3364,9 +3356,7 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
             # when a C/C++ rebuild failed with the model's patch applied AND the same rebuild
             # also failed against the golden (bug-patch-only) state -- see
             # _golden_rebuild_also_fails. Absent for every other dataset/outcome.
-            metrics_to_update["rebuild_infra_suspected"] = report[params.instance_id].get(
-                "rebuild_infra_suspected"
-            )
+            metrics_to_update["rebuild_infra_suspected"] = report[params.instance_id].get("rebuild_infra_suspected")
         else:
             metrics_to_update["resolved"] = False
 

@@ -922,10 +922,7 @@ class TestSWERebenchDatasetProcessor:
             )
             # "python3" may still appear in explanatory bash comments (harmless), but must not
             # be invoked anywhere in the actual script.
-            assert not any(
-                line.split("#", 1)[0].strip().startswith("python3")
-                for line in result.command.splitlines()
-            )
+            assert not any(line.split("#", 1)[0].strip().startswith("python3") for line in result.command.splitlines())
             assert "/tmp/model_patch.diff" in result.command
             assert f"cp {config.base_mounted_dir}/patch.diff /tmp/model_patch.diff" in result.command
             assert "PATCH_APPLY_RC" in result.command
@@ -1916,7 +1913,7 @@ class TestSWEBenchWrapperBuildApptainerCommand:
         quoting already protects it), and CIDR entries (unsupported by Java) must be dropped
         rather than passed through as a no-op value (CUSTOM-SWESMITH-JVM-PROXY-NOQUOTE)."""
         wrapper = self._create_wrapper_no_real_setup(monkeypatch)
-        monkeypatch.setenv("HTTPS_PROXY", "http://user:pass@squidward:3128")
+        monkeypatch.setenv("HTTPS_PROXY", "http://user:pass@squidward:3128")  # pragma: allowlist secret
         monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1,192.168.0.0/16")
         with tempfile.TemporaryDirectory() as tmpdir:
             params = self._make_swesmith_params(tmpdir)
@@ -1941,7 +1938,7 @@ class TestSWEBenchWrapperBuildApptainerCommand:
         """JAVA_TOOL_OPTIONS must never be set for SWE-smith: every JVM invocation echoes it to
         stdout, leaking the proxy password into trajectories/logs (CUSTOM-SWESMITH-JVM-PROXY)."""
         wrapper = self._create_wrapper_no_real_setup(monkeypatch)
-        monkeypatch.setenv("HTTPS_PROXY", "http://user:secretpass@squidward:3128")
+        monkeypatch.setenv("HTTPS_PROXY", "http://user:secretpass@squidward:3128")  # pragma: allowlist secret
         monkeypatch.delenv("NO_PROXY", raising=False)
         with tempfile.TemporaryDirectory() as tmpdir:
             params = self._make_swesmith_params(tmpdir)
