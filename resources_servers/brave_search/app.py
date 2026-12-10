@@ -19,6 +19,7 @@ import asyncio
 import importlib.util
 import io
 import ipaddress
+import json
 import logging
 import multiprocessing
 import os
@@ -280,6 +281,36 @@ def _extract_last_assistant_text(body: BraveSearchVerifyRequest) -> Optional[str
     if isinstance(content, str):
         return content
     return "".join(getattr(part, "text", None) or "" for part in content)
+
+
+def _every_search_failed(body: BraveSearchVerifyRequest) -> bool:
+    """True if the rollout called the search tool and every call came back as an error.
+
+    [CUSTOM-SEARCH-OUTAGE-MASK 2026-12-10] During a Brave API outage every search returns
+    {"search_results": "Error: fetch failed"}: in edge-agenticv3-32node-1e-6, steps 261-266,
+    399 rollouts saw it and 81% of them scored 0, trained as the policy's own failures. A
+    rollout where at least one search worked, or that never searched, is a real outcome.
+    """
+    tool_names = {}
+    search_outputs = []
+    for item in body.response.output:
+        item_type = getattr(item, "type", None)
+        if item_type == "function_call":
+            tool_names[item.call_id] = item.name
+        elif item_type == "function_call_output":
+            search_outputs.append(item)
+    search_outputs = [item.output for item in search_outputs if tool_names.get(item.call_id) == "search"]
+    if not search_outputs:
+        return False
+
+    def failed(raw_output: Any) -> bool:
+        try:
+            text = json.loads(raw_output).get("search_results", "")
+        except (TypeError, ValueError, AttributeError):
+            text = str(raw_output)
+        return isinstance(text, str) and text.startswith("Error:")
+
+    return all(failed(raw_output) for raw_output in search_outputs)
 
 
 class _BlockedURLError(Exception):
@@ -728,6 +759,10 @@ class BraveSearchResourcesServer(SimpleResourcesServer):
                 result = await self._call_search_tool(body)
             text = "\n".join(part.text for part in result.content if hasattr(part, "text"))
             if result.isError:
+                # [CUSTOM-SEARCH-OUTAGE-MASK 2026-12-10] Logged: a Brave API outage (every
+                # call "fetch failed", steps 261-266 of edge-agenticv3-32node-1e-6) used to
+                # show up only in the rollouts.
+                logger.error(f"brave_search.search() tool returned an error: {text[:500]}")
                 return BaseGetSearchQueryResponse(search_results=f"Error: {text}")
             return BaseGetSearchQueryResponse(search_results=text)
         except Exception as e:
@@ -864,6 +899,9 @@ class BraveSearchResourcesServer(SimpleResourcesServer):
         # resources server registered for it in `verifiers`, exactly like ns_tools delegates to
         # math_with_judge.
         verifier_type = body.verifier_type or self.config.default_verifier
+        # [CUSTOM-SEARCH-OUTAGE-MASK 2026-12-10] A zero reward while search was down is masked
+        # from training (see _every_search_failed). mask_sample is read by NeMo-RL.
+        every_search_failed = _every_search_failed(body)
 
         if verifier_type == self.config.default_verifier:
             # Normalized like the response, so an expected "{C}" or "C " still matches.
@@ -871,7 +909,13 @@ class BraveSearchResourcesServer(SimpleResourcesServer):
             response_text = _extract_last_assistant_text(body)
             parsed_option = _normalize_option(box_parser(response_text))
             reward = 1.0 if parsed_option == expected_answer else 0.0
-            return BraveSearchVerifyResponse(**body.model_dump(), reward=reward, parsed_option=parsed_option)
+            return BraveSearchVerifyResponse(
+                **body.model_dump(),
+                reward=reward,
+                parsed_option=parsed_option,
+                every_search_failed=every_search_failed,
+                mask_sample=every_search_failed and reward <= 0.0,
+            )
 
         if verifier_type not in self.config.verifiers:
             raise ValueError(
@@ -888,7 +932,13 @@ class BraveSearchResourcesServer(SimpleResourcesServer):
         if "reward" not in result:
             raise ValueError(f"Verifier did not return 'reward' field. Response: {result}")
 
-        return BraveSearchVerifyResponse(**body.model_dump(), reward=result["reward"], delegated_response=result)
+        return BraveSearchVerifyResponse(
+            **body.model_dump(),
+            reward=result["reward"],
+            delegated_response=result,
+            every_search_failed=every_search_failed,
+            mask_sample=every_search_failed and result["reward"] <= 0.0,
+        )
 
 
 if __name__ == "__main__":

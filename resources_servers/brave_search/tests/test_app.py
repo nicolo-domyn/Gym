@@ -100,7 +100,7 @@ class TestApp:
         server._close_mcp_session.assert_awaited_once()
         server._connect_mcp_session.assert_awaited_once()
 
-    def _verify_request(self, *, expected_answer: str, assistant_text: str, verifier_type=None):
+    def _verify_request(self, *, expected_answer: str, assistant_text: str, verifier_type=None, tool_items=()):
         from nemo_gym.openai_utils import NeMoGymResponse
 
         response = NeMoGymResponse(
@@ -109,13 +109,14 @@ class TestApp:
             model="dummy",
             object="response",
             output=[
+                *tool_items,
                 {
                     "id": "msg_test",
                     "content": [{"annotations": [], "text": assistant_text, "type": "output_text"}],
                     "role": "assistant",
                     "status": "completed",
                     "type": "message",
-                }
+                },
             ],
             parallel_tool_calls=True,
             tool_choice="auto",
@@ -175,6 +176,46 @@ class TestApp:
         call_kwargs = server.server_client.post.call_args.kwargs
         assert call_kwargs["server_name"] == "equivalence_llm_judge"
         assert call_kwargs["url_path"] == "/verify"
+
+    @staticmethod
+    def _tool_items(*calls):
+        """function_call/function_call_output pairs for (tool name, output) tuples."""
+        items = []
+        for i, (name, output) in enumerate(calls):
+            items.append(
+                {"type": "function_call", "call_id": f"c{i}", "name": name, "arguments": "{}", "id": f"fc{i}"}
+            )
+            items.append({"type": "function_call_output", "call_id": f"c{i}", "output": output})
+        return items
+
+    @pytest.mark.parametrize(
+        "calls, reward, masked",
+        [
+            # Search was down for the whole rollout and the answer is wrong: masked.
+            ([("search", '{"search_results":"Error: fetch failed"}')] * 2, 0.0, True),
+            # Same outage, right answer anyway: a real outcome.
+            ([("search", '{"search_results":"Error: fetch failed"}')], 1.0, False),
+            # One search worked: the wrong answer is the policy's.
+            (
+                [
+                    ("search", '{"search_results":"Error: fetch failed"}'),
+                    ("search", '{"search_results":"1. Saarbrücken ..."}'),
+                ],
+                0.0,
+                False,
+            ),
+            # Only browse failed, or no tool at all: not an outage.
+            ([("browse", '{"page_content":"Error: Unexpected error = 404"}')], 0.0, False),
+            ([], 0.0, False),
+        ],
+    )
+    async def test_verify_masks_zero_reward_when_every_search_failed(self, calls, reward, masked) -> None:
+        server = BraveSearchResourcesServer(config=self._config(), server_client=MagicMock(spec=ServerClient))
+        answer = "\\boxed{C}" if reward else "\\boxed{D}"
+        request = self._verify_request(expected_answer="C", assistant_text=answer, tool_items=self._tool_items(*calls))
+        result = await server.verify(request)
+        assert result.reward == reward
+        assert result.mask_sample is masked
 
     async def test_verify_raises_on_unknown_verifier_type(self) -> None:
         server = BraveSearchResourcesServer(config=self._config(), server_client=MagicMock(spec=ServerClient))

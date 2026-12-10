@@ -166,8 +166,24 @@ DISCONNECTED_CLIENT_OS_HELP_TEXT = """We've run into this issue in two different
 
 
 async def request(
-    method: str, url: str, _internal: bool = False, **kwargs: Unpack[_RequestOptions]
+    method: str,
+    url: str,
+    _internal: bool = False,
+    *,
+    retry_on_timeout: bool = True,
+    **kwargs: Unpack[_RequestOptions],
 ) -> ClientResponse:  # pragma: no cover
+    """Send a request with the global aiohttp client, retrying failed attempts.
+
+    [CUSTOM-NO-RETRY-ON-TIMEOUT 2026-12-10] retry_on_timeout=False re-raises a timeout
+    (the client's ClientTimeout(total=3600) ran out) instead of sending the request again.
+    An internal request otherwise retries any exception without limit, so a /run that
+    outlives the client timeout was relaunched every hour while the first one kept running
+    on the server: in edge-agenticv3-32node-1e-6, harbor trials (allowed 8,100 s by
+    harbor_timeout_multiplier 3.0) were relaunched until one attempt finished inside the
+    hour, which held training steps for up to 7 h and threw away 61% of harbor
+    container-hours. The default keeps the old behaviour for every other caller.
+    """
     # Faster JSON dumps than the default aiohttp json
     if kwargs.get("json"):
         kwargs["data"] = orjson.dumps(kwargs.pop("json"))
@@ -208,6 +224,11 @@ async def request(
         except Exception as e:
             if _GLOBAL_AIOHTTP_CLIENT_REQUEST_DEBUG:
                 print_exc()
+
+            # [CUSTOM-NO-RETRY-ON-TIMEOUT] aiohttp raises asyncio.TimeoutError (or a subclass)
+            # when the total timeout runs out.
+            if not retry_on_timeout and isinstance(e, asyncio.TimeoutError):
+                raise
 
             # Don't increment internal since we know we are ok. If we are not, the head server will shut everything down anyways.
             if not _internal:
@@ -292,7 +313,13 @@ class ServerClient(BaseModel):
         return f"http://{server_config_dict.host}:{server_config_dict.port}"
 
     async def request(
-        self, server_name: str, url_path: str, method: str, **kwargs: Unpack[_RequestOptions]
+        self,
+        server_name: str,
+        url_path: str,
+        method: str,
+        *,
+        retry_on_timeout: bool = True,
+        **kwargs: Unpack[_RequestOptions],
     ) -> ClientResponse:
         server_config_dict = get_first_server_config_dict(self.global_config_dict, server_name)
         base_url = self._build_server_base_url(server_config_dict)
@@ -302,7 +329,14 @@ class ServerClient(BaseModel):
             if isinstance(json_obj, BaseModel):
                 kwargs["json"] = json_obj.model_dump(exclude_unset=True)
 
-        return await request(method=method, url=f"{base_url}{url_path}", _internal=True, **kwargs)
+        # [CUSTOM-NO-RETRY-ON-TIMEOUT] see request().
+        return await request(
+            method=method,
+            url=f"{base_url}{url_path}",
+            _internal=True,
+            retry_on_timeout=retry_on_timeout,
+            **kwargs,
+        )
 
     async def get(
         self,

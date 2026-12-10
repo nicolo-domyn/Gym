@@ -188,7 +188,10 @@ class SWEBenchWrapperConfig(BaseResponsesAPIAgentConfig):
             "Real generation context cap (chars/tokens), matching policy.max_total_sequence_length. "
             "When set, enables a pre-flight token-budget check in OpenHands' NemoGymClient before "
             "sending each completion request, to fail a rollout cleanly. Dangerous since a failed"
-            "rollout gets a 0 reward via a synthetic `finish` call and is hard to detect."
+            "rollout gets a 0 reward via a synthetic `finish` call and is hard to detect. "
+            "[CUSTOM-SWE-CONTEXT-LIMIT-FROM-TOKENS 2026-12-10] The pinned OpenHands fork has no "
+            "such pre-flight check; this value is used instead to detect, from the trajectory's "
+            "token counts, an episode whose context filled up (see _hit_context_limit)."
         ),
     )
 
@@ -1467,6 +1470,20 @@ class OpenHandsHarnessProcessor(BaseDatasetHarnessProcessor):
                 )
                 if result.returncode == 0:
                     print(f"OpenHands already set up at {setup_dir}", flush=True)
+                    # [CUSTOM-SWESMITH-HIDE-HISTORY 2026-12-10] openhands.sh (and so every
+                    # patch_openhands_*.py) only runs on a fresh setup, so an existing setup
+                    # would keep leaking SWE-smith answers through git history. This patch
+                    # only edits evaluation/ (read from Lustre, not from an image) and is
+                    # idempotent, so apply it here too.
+                    self._run_setup_command(
+                        shlex.join(
+                            [
+                                sys.executable,
+                                str(self.parent_dir / "setup_scripts" / "patch_openhands_swesmith_hide_history.py"),
+                                str(openhands_dir),
+                            ]
+                        )
+                    )
                     self._require_openhands_images_ready(setup_dir)
                     return setup_dir
 
@@ -1826,6 +1843,33 @@ def update_metrics(metrics_fpath: Path, update_dict: Dict[str, Any]) -> None:
     tmp_fpath = metrics_fpath.with_name(f".{metrics_fpath.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     tmp_fpath.write_text(json.dumps(existing_dict | update_dict))
     os.replace(tmp_fpath, metrics_fpath)
+
+
+def _hit_context_limit(messages: List[Dict[str, Any]], max_model_len: Optional[int]) -> bool:
+    """Whether any generation in the trajectory filled the whole context window.
+
+    [CUSTOM-SWE-CONTEXT-LIMIT-FROM-TOKENS 2026-12-10] _classify_agent_error only recognizes a
+    context overflow by its error text, and in practice that text never arrives: the pinned
+    OpenHands fork (87fbbca) has no reader for NEMO_GYM_MAX_MODEL_LEN, and vllm_model turns
+    vLLM's 400 "maximum context length" rejection into an empty completion with
+    finish_reason="length" instead of an error. In run edge-agenticv3-32node-1e-6, all 1,186
+    SWE rollouts cut off mid-generation ended at exactly max_model_len (131,072) tokens, were
+    classified "other", and were never masked; 143 of them were still graded resolved
+    (reward 1) on a patch written before the runaway generation. The token counts are the
+    reliable signal, so read them directly. Returns False when max_model_len is not set.
+    """
+    if not max_model_len:
+        return False
+    for message in messages:
+        if message.get("role") != "assistant":
+            continue
+        prompt_token_ids = message.get("prompt_token_ids")
+        generation_token_ids = message.get("generation_token_ids")
+        if prompt_token_ids is None or generation_token_ids is None:
+            continue
+        if len(prompt_token_ids) + len(generation_token_ids) >= max_model_len:
+            return True
+    return False
 
 
 def _compute_mask_sample(
@@ -3326,23 +3370,12 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
         else:
             metrics_to_update["resolved"] = False
 
-        # Decide whether to mask this sample from the GRPO gradient.
-        # 1) Patch passed eval but agent did not actually submit (hit max-turns
-        #    or blew the context window) — the reward is accidental.
-        # 2) Final eval step timed out — reward is unreliable.
-        # 3) Agent itself timed out (wall-clock) — mask regardless of resolved.
-        persisted_metrics = SWEBenchMetrics.model_validate(read_metrics_dict(params.metrics_fpath))
-        resolved_now = metrics_to_update.get("resolved", False)
-        agent_error_kind = persisted_metrics.agent_error_kind
-        eval_timed_out = bool(persisted_metrics.eval_timed_out)
-        agent_timed_out = bool(persisted_metrics.agent_timed_out)
-        if (
-            (resolved_now and agent_error_kind in ("max_iteration", "context_window"))
-            or eval_timed_out
-            or agent_timed_out
-        ):
-            params.mask_sample = True
-
+        # [CUSTOM-SWE-MASK-SAMPLE-STALE 2026-12-10] A leftover copy of the mask decision used to
+        # sit here and set `params.mask_sample = True`. SWEBenchWrapperInstanceConfig has no such
+        # field since CUSTOM-SWE-MASK-SAMPLE moved it to SWEBenchMetrics, so pydantic raised
+        # ValueError on every agent timeout, eval timeout, and resolved-after-max-iteration or
+        # context-window episode: the /run returned 500 and the async collector discarded the
+        # whole group of 8 instead of masking the one sample. The decision is made once, below.
         trajectories_dir = params.persistent_dir / "trajectories"
         chat_completions_trajectory, chat_completions_tools = self.get_openhands_trajectory_from_completions(
             trajectories_dir, params.instance_id
@@ -3357,10 +3390,15 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
         input_items, output_items = split_responses_input_output_items(responses_items)
 
         # Decide whether to mask this sample from the GRPO gradient.
-        persisted_metrics = SWEBenchMetrics.model_validate_json(params.metrics_fpath.read_text())
+        persisted_metrics = SWEBenchMetrics.model_validate(read_metrics_dict(params.metrics_fpath))
+        agent_error_kind = persisted_metrics.agent_error_kind
+        # [CUSTOM-SWE-CONTEXT-LIMIT-FROM-TOKENS 2026-12-10] see _hit_context_limit.
+        if _hit_context_limit(chat_completions_trajectory, params.max_model_len):
+            agent_error_kind = "context_window"
+            metrics_to_update["agent_error_kind"] = agent_error_kind
         metrics_to_update["mask_sample"] = _compute_mask_sample(
             resolved_now=metrics_to_update.get("resolved", False),
-            agent_error_kind=persisted_metrics.agent_error_kind,
+            agent_error_kind=agent_error_kind,
             eval_timed_out=bool(persisted_metrics.eval_timed_out),
             agent_timed_out=bool(persisted_metrics.agent_timed_out),
             lost_trajectory=len(output_items) == 0,

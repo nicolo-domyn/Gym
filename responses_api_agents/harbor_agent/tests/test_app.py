@@ -28,6 +28,7 @@ from responses_api_agents.harbor_agent.app import (
     HarborAgent,
     HarborAgentConfig,
     HarborRunRequest,
+    _infra_failure_reason,
 )
 from responses_api_agents.harbor_agent.utils import HarborAgentUtils
 
@@ -724,3 +725,61 @@ class TestMergeMessageAndReasoning:
     def test_returns_message_when_no_reasoning(self) -> None:
         assert HarborAgentUtils._merge_message_and_reasoning("answer", None) == "answer"
         assert HarborAgentUtils._merge_message_and_reasoning("answer", "") == "answer"
+
+
+
+class TestInfraFailureReason:
+    """[CUSTOM-HARBOR-MASK-INFRA] Which trials are masked from training."""
+
+    OUTPUT = [{"type": "message"}]
+    GRADED = {"verifier_result": {"rewards": {"reward": 0.0}}, "exception_info": None}
+
+    def test_graded_trial_is_kept(self) -> None:
+        assert _infra_failure_reason(self.GRADED, self.OUTPUT, 0.0, "Running pytest...") is None
+
+    def test_failed_job_is_masked(self) -> None:
+        assert _infra_failure_reason(None, [], 0.0) is not None
+
+    def test_no_model_output_is_masked(self) -> None:
+        assert _infra_failure_reason(self.GRADED, [], 0.0) is not None
+
+    def test_environment_exception_is_masked(self) -> None:
+        trial = {"verifier_result": None, "exception_info": {"exception_type": "EnvironmentStartTimeoutError"}}
+        assert "EnvironmentStartTimeoutError" in _infra_failure_reason(trial, self.OUTPUT, 0.0)
+
+    def test_agent_timeout_with_verifier_result_is_kept(self) -> None:
+        trial = {**self.GRADED, "exception_info": {"exception_type": "AgentTimeoutError"}}
+        assert _infra_failure_reason(trial, self.OUTPUT, 0.0) is None
+
+    def test_missing_verifier_result_is_masked_unless_disabled(self) -> None:
+        trial = {"verifier_result": None, "exception_info": None}
+        assert _infra_failure_reason(trial, self.OUTPUT, 0.0) is not None
+        disabled = {**trial, "config": {"verifier": {"disable": True}}}
+        assert _infra_failure_reason(disabled, self.OUTPUT, 0.0) is None
+
+    def test_failed_test_requirement_masks_only_a_zero_reward(self) -> None:
+        stdout = "  Installing: numpy==1.21.0\nWarning: Failed to install numpy==1.21.0\nSome tests failed."
+        assert _infra_failure_reason(self.GRADED, self.OUTPUT, 0.0, stdout) is not None
+        assert _infra_failure_reason(self.GRADED, self.OUTPUT, 1.0, stdout) is None
+
+    @pytest.mark.parametrize(
+        "exception_type",
+        [
+            # Exec server answered 500: raise_for_status() aborts the trial before verification.
+            "HTTPStatusError",
+            # Container disk full while the agent or verifier ran.
+            "OSError",
+            # Harbor already retried once.
+            "VerifierTimeoutError",
+        ],
+    )
+    def test_trial_exception_without_grade_is_masked(self, exception_type: str) -> None:
+        # Harbor's Trial.run() skips or aborts verification on any exception but
+        # AgentTimeoutError, so these trials have no verifier_result.
+        trial = {"verifier_result": None, "exception_info": {"exception_type": exception_type}}
+        assert _infra_failure_reason(trial, self.OUTPUT, 0.0) is not None
+
+    def test_disk_full_in_verifier_output_masks_a_zero_reward(self) -> None:
+        stdout = "OSError: [Errno 28] No space left on device\nSome tests failed."
+        assert _infra_failure_reason(self.GRADED, self.OUTPUT, 0.0, stdout) is not None
+        assert _infra_failure_reason(self.GRADED, self.OUTPUT, 1.0, stdout) is None

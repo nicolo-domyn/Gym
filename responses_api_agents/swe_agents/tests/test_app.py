@@ -49,6 +49,7 @@ from responses_api_agents.swe_agents.app import (
     SWEBenchWrapperServerConfig,
     SWERebenchDatasetProcessor,
     _compute_mask_sample,
+    _hit_context_limit,
     runner_ray_remote,
     update_metrics,
 )
@@ -441,6 +442,34 @@ class TestComputeMaskSample:
         # Shouldn't happen in practice (an empty trajectory can't resolve), but the OR
         # must not accidentally become conditional on resolved_now being False.
         assert self._clean(resolved_now=True, lost_trajectory=True) is True
+
+
+class TestHitContextLimit:
+    """[CUSTOM-SWE-CONTEXT-LIMIT-FROM-TOKENS] Context overflow detected from token counts."""
+
+    @staticmethod
+    def _assistant(prompt_len: int, generation_len: int) -> dict:
+        return {
+            "role": "assistant",
+            "content": "x",
+            "prompt_token_ids": [0] * prompt_len,
+            "generation_token_ids": [0] * generation_len,
+        }
+
+    def test_generation_filling_the_context_hits_the_limit(self) -> None:
+        messages = [{"role": "user", "content": "task"}, self._assistant(100, 28)]
+        assert _hit_context_limit(messages, 128) is True
+
+    def test_generation_below_the_context_does_not(self) -> None:
+        messages = [{"role": "user", "content": "task"}, self._assistant(100, 27)]
+        assert _hit_context_limit(messages, 128) is False
+
+    def test_messages_without_token_ids_are_ignored(self) -> None:
+        messages = [{"role": "assistant", "content": "x" * 1000}]
+        assert _hit_context_limit(messages, 128) is False
+
+    def test_unset_max_model_len_disables_the_check(self) -> None:
+        assert _hit_context_limit([self._assistant(100, 28)], None) is False
 
 
 ########################################

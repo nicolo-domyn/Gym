@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 from pytest import MonkeyPatch, raises
@@ -249,3 +250,24 @@ class TestServerUtils:
                 pass
 
         TestSimpleServer.run_webserver()
+
+    # [CUSTOM-NO-RETRY-ON-TIMEOUT 2026-12-10]
+    async def test_request_does_not_retry_timeout_when_asked(self, monkeypatch: MonkeyPatch) -> None:
+        client = MagicMock()
+        client.request = AsyncMock(side_effect=asyncio.TimeoutError())
+        monkeypatch.setattr(nemo_gym.server_utils, "get_global_aiohttp_client", lambda: client)
+        monkeypatch.setattr(nemo_gym.server_utils.asyncio, "sleep", AsyncMock())
+
+        with raises(asyncio.TimeoutError):
+            await nemo_gym.server_utils.request("POST", "http://agent/run", _internal=True, retry_on_timeout=False)
+        assert client.request.await_count == 1
+
+    async def test_request_retries_internal_timeout_by_default(self, monkeypatch: MonkeyPatch) -> None:
+        response = MagicMock()
+        client = MagicMock()
+        client.request = AsyncMock(side_effect=[asyncio.TimeoutError(), asyncio.TimeoutError(), response])
+        monkeypatch.setattr(nemo_gym.server_utils, "get_global_aiohttp_client", lambda: client)
+        monkeypatch.setattr(nemo_gym.server_utils.asyncio, "sleep", AsyncMock())
+
+        assert await nemo_gym.server_utils.request("POST", "http://agent/run", _internal=True) is response
+        assert client.request.await_count == 3
