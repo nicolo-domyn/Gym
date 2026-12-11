@@ -61,7 +61,9 @@ Common `harbor_environment_kwargs` for this environment:
 - `workdir`: override container working directory.
 - `singularity_scratch_dir`: host directory under which each container gets a fresh
   scratch directory for its `/tmp` and `$HOME` (default: `$TMPDIR` or `/tmp`), removed
-  when the container stops. Created if missing.
+  when the container stops. Created if missing. The config uses one subdirectory per
+  `$SLURM_JOB_ID`: a killed job never stops its containers, and its directories can then be
+  removed by job id.
 - `singularity_scratch_workdir`: put the workdir on that scratch directory too (default
   `false`), out of the 64 MiB `--writable-tmpfs` overlay. Only for images that ship nothing
   in the workdir: the scratch directory hides what the image has there.
@@ -91,14 +93,24 @@ With `singularity_network_isolation: true` each container runs with
   in a thread of its own, and the container's proxy variables point there. A temporary
   forwarder covers the task's `setup.sh`, which runs before the server. With no proxy, or
   with `allow_internet = false` in the task, the container has no way out.
+
+In both modes the container shows neither the node nor the cluster user:
+
 - **Host name and `/etc/hosts`.** The container's hostname is `sandbox` (`--hostname`),
   not the node's. `/etc/hosts` is generated and bound read-only: it maps `localhost` and
   `sandbox` to loopback, because the images' file is empty and `localhost` used to be
   resolved by the cluster DNS.
-
-In both modes the shell prompt the model reads is `user@sandbox:<dir>$`: bootstrap copies a
-`.bashrc` and a `.bash_profile` that set it into the container's `$HOME` (its scratch
-directory), because the images' `/etc/bash.bashrc` would show the host user and node.
+- **User.** Without `--fakeroot`, generated `/etc/passwd` and `/etc/group` are bound
+  read-only: the host uid and gid are `user`, with home `/home/user` on the scratch
+  directory, so `whoami`, `id`, `ls -l` and `$HOME` do not show the cluster user. Other
+  image users show as numeric uids. Under `--fakeroot` the user is `root`.
+- **Prompt.** `user@sandbox:<dir>$`, set by a `.bashrc` and `.bash_profile` that bootstrap
+  copies into `$HOME` (the images' `/etc/bash.bashrc` would show the host user and node).
+  `.bash_profile` sources `~/.profile` first, so what installers write there still applies.
+- **Host paths.** The mount table (`/proc/self/mountinfo`, `findmnt`) shows the host side of
+  each bind, which can hold the cluster user name. `Terminus2NemoGym` replaces the cluster
+  user and node names with `user` and `sandbox` in the terminal text the model reads; those
+  host paths are unreachable from the container, so nothing usable changes.
 
 The proxy should refuse non-public destinations (squidward `DENY_NON_PUBLIC_DST=true`):
 otherwise cluster services on ports 80/443 stay reachable through it. With `false` the

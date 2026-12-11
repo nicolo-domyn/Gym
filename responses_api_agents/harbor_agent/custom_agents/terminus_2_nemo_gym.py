@@ -14,17 +14,75 @@
 # limitations under the License.
 import asyncio
 import json
+import os
+import pwd
+import re
+import socket
 import time
 from pathlib import Path
 from typing import Any, Literal
 
 from harbor.agents.terminus_2.terminus_2 import Terminus2
+from harbor.agents.terminus_2.tmux_session import TmuxSession
 from harbor.environments.base import BaseEnvironment
 from harbor.llms.base import BaseLLM
 from harbor.models.agent.context import AgentContext
+from harbor.models.trial.paths import EnvironmentPaths
 
 from responses_api_agents.harbor_agent.custom_agents.llms.nemo_gym_llm import NemoGymLLM
-from responses_api_agents.harbor_agent.custom_envs.singularity.singularity import MemoryLimitExceededError
+from responses_api_agents.harbor_agent.custom_envs.singularity.singularity import (
+    _CONTAINER_HOSTNAME,
+    _CONTAINER_USER,
+    MemoryLimitExceededError,
+)
+
+
+def redact_identity(text: str, user: str | None, hostname: str | None) -> str:
+    """[CUSTOM] Replace the cluster user and node names in terminal text with the container's.
+
+    The container shows `user` and `sandbox` (see singularity.py: _passwd_file, _identity_args),
+    but the mount table (/proc/self/mountinfo, findmnt) lists the host side of each bind, whose
+    path can hold the cluster user name (e.g. .../<user>/harbor_scratch/...). Those host paths
+    are unreachable from the container, so renaming them hides the name and breaks nothing the
+    model could use.
+
+    Args:
+        text: Terminal text (a captured pane).
+        user: The cluster user name, or None to leave user names alone.
+        hostname: The node's host name, or None to leave host names alone.
+
+    Returns:
+        The text with each whole-word occurrence of the names replaced.
+    """
+    if not text:
+        return text
+    hosts = set()
+    if hostname and hostname not in ("localhost", _CONTAINER_HOSTNAME):
+        hosts = {hostname, hostname.split(".")[0]}
+    # Longest first, so the full name is replaced before its first label.
+    for host in sorted(hosts, key=len, reverse=True):
+        text = re.sub(rf"(?<![\w-]){re.escape(host)}(?![\w-])", _CONTAINER_HOSTNAME, text)
+    if user and user not in ("root", _CONTAINER_USER):
+        text = re.sub(rf"(?<![\w.-]){re.escape(user)}(?![\w-])", _CONTAINER_USER, text)
+    return text
+
+
+class _RedactingTmuxSession(TmuxSession):
+    """[CUSTOM] TmuxSession whose captured panes go through redact_identity.
+
+    All terminal text Terminus2 shows the model comes from capture_pane. The containers run on
+    this node as this user, so this process's user and host names are the ones to hide.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._redact_user = pwd.getpwuid(os.getuid()).pw_name
+        self._redact_hostname = socket.gethostname()
+
+    async def capture_pane(self, capture_entire: bool = False) -> str:
+        return redact_identity(
+            await super().capture_pane(capture_entire=capture_entire), self._redact_user, self._redact_hostname
+        )
 
 
 class Terminus2NemoGym(Terminus2):
@@ -107,6 +165,29 @@ class Terminus2NemoGym(Terminus2):
             *args,
             **kwargs,
         )
+
+    async def setup(self, environment: BaseEnvironment) -> None:
+        """[CUSTOM] Terminus2.setup (harbor 9dddd797b) with a _RedactingTmuxSession.
+
+        Same steps as the parent otherwise; a test fails if a harbor bump changes them.
+        """
+        if self._record_terminal_session:
+            local_recording_path = environment.trial_paths.agent_dir / "recording.cast"
+            remote_recording_path = EnvironmentPaths.agent_dir / "recording.cast"
+        else:
+            local_recording_path = None
+            remote_recording_path = None
+
+        self._session = _RedactingTmuxSession(
+            session_name=self.name(),
+            environment=environment,
+            logging_path=EnvironmentPaths.agent_dir / "terminus_2.pane",
+            local_asciinema_recording_path=local_recording_path,
+            remote_asciinema_recording_path=remote_recording_path,
+            pane_width=self._tmux_pane_width,
+            pane_height=self._tmux_pane_height,
+        )
+        await self._session.start()
 
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
         """Override run() to gracefully handle agent errors.

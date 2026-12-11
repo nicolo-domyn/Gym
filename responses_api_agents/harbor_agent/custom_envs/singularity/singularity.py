@@ -25,7 +25,7 @@ import fcntl
 import hashlib
 import json
 import os
-import pwd
+import posixpath
 import shutil
 import signal
 import socket
@@ -209,8 +209,11 @@ _PROXY_ENV_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https
 _ISOLATED_NO_PROXY = "localhost,127.0.0.1,::1"
 # sun_path holds 107 bytes plus the terminator; keep a margin.
 _MAX_UNIX_SOCKET_PATH = 100
-# Host name of a network-isolated container (--hostname), mapped to loopback in its /etc/hosts.
+# [CUSTOM] Host name of the container (--hostname), mapped to loopback in its /etc/hosts.
 _CONTAINER_HOSTNAME = "sandbox"
+# [CUSTOM] Without --fakeroot, the container's name and $HOME for the host uid (see _passwd_file).
+_CONTAINER_USER = "user"
+_CONTAINER_HOME = f"/home/{_CONTAINER_USER}"
 
 # [CUSTOM] Shell startup files the bootstrap copies into the container's $HOME (the per-trial
 # scratch). The images' /etc/bash.bashrc sets PS1 to `\u@\h:\w\$ `, so the model read the host
@@ -218,8 +221,11 @@ _CONTAINER_HOSTNAME = "sandbox"
 # `bash --login`) reads ~/.bash_profile after /etc/profile, an interactive non-login shell reads
 # ~/.bashrc after /etc/bash.bashrc: both end with this prompt. "user", not "root": a root prompt
 # invites apt-get and writes to /usr, which fail without --fakeroot.
+# A login shell reads only the first of ~/.bash_profile, ~/.bash_login and ~/.profile, so
+# ~/.bash_profile sources ~/.profile (where installers add PATH or venv lines), then ~/.bashrc,
+# whose prompt wins.
 _SHELL_RC = "PS1='user@sandbox:\\w\\$ '\n"
-_SHELL_PROFILE = "[ -f ~/.bashrc ] && . ~/.bashrc\n"
+_SHELL_PROFILE = "[ -f ~/.profile ] && . ~/.profile\n[ -f ~/.bashrc ] && . ~/.bashrc\n"
 
 # [CUSTOM] Variables in which Singularity (or Apptainer) shows host paths in the container: the
 # host side of every bind (staging, trial dirs, task files) and the image's path. The
@@ -295,6 +301,115 @@ def _hosts_file(hostname: str) -> str:
     """
     names = list(dict.fromkeys(["localhost", "localhost.localdomain", hostname, hostname.split(".")[0]]))
     return f"127.0.0.1\t{' '.join(names)}\n::1\tlocalhost ip6-localhost ip6-loopback\n"
+
+
+def _passwd_file(uid: int, gid: int) -> str:
+    """[CUSTOM] /etc/passwd for a container without --fakeroot: the host uid is _CONTAINER_USER.
+
+    Singularity adds the host user's entry (cluster user name, host home) to the image's
+    /etc/passwd, so `whoami`, `id`, `ls -l` and `~` would show the cluster user. Only root,
+    nobody and the host uid are listed: other image users show as their numeric uid.
+
+    Args:
+        uid: The host uid the container runs as.
+        gid: Its primary gid.
+
+    Returns:
+        The file's content.
+    """
+    return (
+        "root:x:0:0:root:/root:/bin/bash\n"
+        "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n"
+        f"{_CONTAINER_USER}:x:{uid}:{gid}::{_CONTAINER_HOME}:/bin/bash\n"
+    )
+
+
+def _group_file(gid: int) -> str:
+    """[CUSTOM] /etc/group to go with _passwd_file: the primary gid is _CONTAINER_USER.
+
+    Args:
+        gid: The host user's primary gid.
+
+    Returns:
+        The file's content.
+    """
+    return f"root:x:0:\nnogroup:x:65534:\n{_CONTAINER_USER}:x:{gid}:\n"
+
+
+def _identity_args(staging_dir: Path, fakeroot: bool) -> list[str]:
+    """[CUSTOM] `singularity exec` options that hide the node and the cluster user.
+
+    Used on both server paths: `--hostname _CONTAINER_HOSTNAME` and a read-only /etc/hosts
+    mapping it to loopback, plus /etc/passwd and /etc/group without --fakeroot. _start_server
+    writes the files into the staging directory.
+
+    Args:
+        staging_dir: The container's staging directory on the host.
+        fakeroot: Whether the container runs with --fakeroot (then the user is root).
+
+    Returns:
+        The options.
+    """
+    files = ["hosts"] if fakeroot else ["hosts", "passwd", "group"]
+    binds = [arg for name in files for arg in ("-B", f"{staging_dir / name}:/etc/{name}:ro")]
+    return ["--hostname", _CONTAINER_HOSTNAME, *binds]
+
+
+def _rmtree_writable(path: Path) -> None:
+    """[CUSTOM] Remove a directory tree, making read-only directories writable on the way.
+
+    The agent can leave read-only (555) or unreadable (000) directories, and files copied from
+    the task store keep their modes: rmtree(ignore_errors=True) would leave their contents
+    behind. Everything in the scratch belongs to this user, so a chmod is enough. An
+    unreadable directory is removed recursively from the handler, since retrying the failed
+    open would not make rmtree descend into it. Remaining errors are ignored.
+
+    Args:
+        path: The directory to remove.
+    """
+
+    def make_writable_and_retry(func, failed_path, _exc) -> None:
+        try:
+            os.chmod(os.path.dirname(failed_path), 0o700)
+            if os.path.isdir(failed_path) and not os.path.islink(failed_path):
+                os.chmod(failed_path, 0o700)
+                if func is not os.rmdir:
+                    shutil.rmtree(failed_path, onexc=make_writable_and_retry)
+                    return
+            func(failed_path)
+        except OSError:
+            pass
+
+    shutil.rmtree(path, onexc=make_writable_and_retry)
+
+
+def _resolve_dockerfile_workdir(dockerfile: Path) -> str | None:
+    """[CUSTOM] The WORKDIR of a Dockerfile's last stage, as an absolute normalized path.
+
+    A relative WORKDIR is relative to the previous one, as in Docker (`/` at the start of each
+    stage). Variables (`WORKDIR $APP_HOME`) are not expanded, so such a value raises.
+
+    Args:
+        dockerfile: The Dockerfile.
+
+    Returns:
+        The workdir, or None if the last stage sets none.
+
+    Raises:
+        ValueError: if the WORKDIR has a variable.
+    """
+    workdir: str | None = None
+    for line in dockerfile.read_text().splitlines():
+        line = line.strip()
+        keyword = line.split(None, 1)[0].upper() if line else ""
+        if keyword == "FROM":
+            workdir = None
+        elif keyword == "WORKDIR" and len(line.split(None, 1)) == 2:
+            value = line.split(None, 1)[1].strip().strip("\"'")
+            if "$" in value:
+                raise ValueError(f"WORKDIR {value!r} has a variable, which is not expanded")
+            workdir = posixpath.normpath(posixpath.join(workdir or "/", value))
+    return workdir
 
 
 class _ProxyForwarder:
@@ -436,6 +551,8 @@ class SingularityEnvironment(BaseEnvironment):
             was filled by the verifier's `pip install` of test dependencies (ENOSPC). The
             directory is new for every container and removed in stop(), so nothing is
             shared between trials, and the host $HOME is never touched. Created if missing.
+            Best per job (e.g. $SLURM_JOB_ID): a killed job never runs stop(), and its
+            directories can then be removed by job id.
         singularity_scratch_workdir: [CUSTOM] Put the workdir on that scratch directory too
             (default False). The bootstrap copies the task's files into the workdir, and the
             agent writes its outputs there: in the overlay, a 5001 x 1001 CSV already failed
@@ -445,9 +562,9 @@ class SingularityEnvironment(BaseEnvironment):
         singularity_network_isolation: [CUSTOM] Run every container in its own network
             namespace with only loopback (default True; see _start_isolated_server). The
             ports a task opens no longer collide between trials, the exec server is not
-            reachable from other containers, and the only way out is the proxy. The
-            container's hostname is _CONTAINER_HOSTNAME, not the node's. False keeps the
-            shared host network and the TCP exec server.
+            reachable from other containers, and the only way out is the proxy. False keeps
+            the shared host network and the TCP exec server. Either way the container's
+            hostname is _CONTAINER_HOSTNAME, not the node's (see _identity_args).
         singularity_socket_dir: [CUSTOM] Host directory for the per-container unix sockets of
             network isolation (default /tmp). Socket paths are limited to ~107 bytes, so it
             must be short: not $TMPDIR, which may point to a long Lustre path.
@@ -506,8 +623,8 @@ class SingularityEnvironment(BaseEnvironment):
         self._stream_task: asyncio.Task | None = None
         self._memory_watchdog_task: asyncio.Task | None = None
         self._http_client: httpx.AsyncClient | None = None
-        # [CUSTOM] Network isolation: per-container directory of the exec and proxy sockets
-        # and of /etc/hosts, and the host side of the proxy path.
+        # [CUSTOM] Network isolation: per-container directory of the exec and proxy sockets,
+        # and the host side of the proxy path.
         self._run_dir: Path | None = None
         self._proxy_forwarder: _ProxyForwarder | None = None
 
@@ -565,20 +682,20 @@ class SingularityEnvironment(BaseEnvironment):
             self.logger.debug(f"Using pre-built .sif image: {sif_path}")
 
     def _resolve_workdir(self) -> str:
-        """Resolve container workdir: kwarg > Dockerfile WORKDIR > default."""
+        """Resolve container workdir: kwarg > Dockerfile WORKDIR > default.
+
+        [CUSTOM] Always absolute and normalized, as it goes to --pwd, --scratch and the
+        bootstrap (see _resolve_dockerfile_workdir). A WORKDIR with a variable falls back to /app.
+        """
         if self._workdir_override and self._workdir_override.strip():
-            return self._workdir_override.strip()
+            return posixpath.normpath(posixpath.join("/", self._workdir_override.strip()))
         if self._dockerfile_path.exists():
-            workdir = "/app"
             try:
-                with open(self._dockerfile_path, "r") as f:
-                    for line in f:
-                        line = line.strip()
-                        if line.upper().startswith("WORKDIR "):
-                            workdir = line.split(None, 1)[1].strip()
+                return _resolve_dockerfile_workdir(self._dockerfile_path) or "/app"
+            except ValueError as e:
+                self.logger.warning(f"{self._dockerfile_path}: {e}; using /app")
             except Exception:
                 pass
-            return workdir
         return "/app"
 
     def _reserve_port(self) -> tuple[socket.socket, int]:
@@ -692,6 +809,19 @@ class SingularityEnvironment(BaseEnvironment):
         # [CUSTOM] Shell startup files with a fixed prompt, copied into $HOME by bootstrap.
         (self._staging_dir / "bashrc").write_text(_SHELL_RC)
         (self._staging_dir / "bash_profile").write_text(_SHELL_PROFILE)
+        # [CUSTOM] Bound over /etc/hosts, and without --fakeroot over /etc/passwd and /etc/group
+        # (see _identity_args).
+        (self._staging_dir / "hosts").write_text(_hosts_file(_CONTAINER_HOSTNAME))
+        if not self._fakeroot:
+            (self._staging_dir / "passwd").write_text(_passwd_file(os.getuid(), os.getgid()))
+            (self._staging_dir / "group").write_text(_group_file(os.getgid()))
+        # [CUSTOM] Without --fakeroot Singularity sets $HOME to the host home path: the bootstrap
+        # sets HOME, USER and LOGNAME to match _passwd_file.
+        identity_env = (
+            ""
+            if self._fakeroot
+            else f'export HOME="{_CONTAINER_HOME}" USER="{_CONTAINER_USER}" LOGNAME="{_CONTAINER_USER}"\n'
+        )
 
         # Create bootstrap script: run task setup once, then start server.
         # Server is invoked as "_hbexec.py" (non-obvious name so agent kill commands
@@ -706,6 +836,7 @@ class SingularityEnvironment(BaseEnvironment):
             'export HARBOR_STAGING="/staging/env_files"\n'
             "# [CUSTOM] No host paths in the environment: see _HOST_PATH_ENV_VARS.\n"
             f"unset {' '.join(_HOST_PATH_ENV_VARS)}\n"
+            f"{identity_env}"
             "\n"
             'mkdir -p "$WORKDIR"\n'
             "# [CUSTOM] tmux socket dir in /, outside the workdir: tests check what the agent left\n"
@@ -894,10 +1025,9 @@ class SingularityEnvironment(BaseEnvironment):
           _CONTAINER_NET_DIR, to the real proxy; the server relays
           127.0.0.1:_PROXY_FORWARDER_PORT to it, and the container's proxy variables point
           there. Without a proxy, or with allow_internet=false, there is no way out at all.
-        - /etc/hosts is generated (_hosts_file): `localhost` used to be resolved by the
-          cluster DNS, which the container cannot reach any more.
-        - `--hostname _CONTAINER_HOSTNAME` (its own UTS namespace, unprivileged): the node's
-          name no longer shows in the container. /etc/hosts maps it to loopback.
+        - /etc/hosts is generated (_hosts_file, bound by _identity_args on both paths):
+          `localhost` used to be resolved by the cluster DNS, which the container cannot
+          reach any more.
 
         Raises:
             ValueError: if the exec socket path would be too long (singularity_socket_dir),
@@ -911,9 +1041,7 @@ class SingularityEnvironment(BaseEnvironment):
                 f"Unix socket path {exec_socket} is longer than {_MAX_UNIX_SOCKET_PATH} bytes: "
                 "set singularity_socket_dir to a shorter directory"
             )
-        hosts_file = self._run_dir / "hosts"
-        hosts_file.write_text(_hosts_file(_CONTAINER_HOSTNAME))
-        binds = ["-B", f"{hosts_file}:/etc/hosts:ro"]
+        binds: list[str] = []
 
         # The container gets the forwarder's address instead of the real proxy's.
         env = {
@@ -949,8 +1077,6 @@ class SingularityEnvironment(BaseEnvironment):
                 "--net",
                 "--network",
                 "none",
-                "--hostname",
-                _CONTAINER_HOSTNAME,
                 *binds,
                 str(self._sif_path),
                 *self._bootstrap_cmd(["--fd", str(fd), *server_args]),
@@ -1034,14 +1160,14 @@ class SingularityEnvironment(BaseEnvironment):
                     no_mount_args.extend(["--no-mount", part])
         # [CUSTOM] Fresh host-side scratch for /tmp and $HOME (see singularity_scratch_dir in
         # the class docstring). Recreated on every attempt so a retry never sees what a
-        # failed attempt wrote. Inside the container $HOME is the user's passwd home
-        # (/root under --fakeroot); --scratch puts an empty directory over that path, the
-        # host home itself is never mounted.
+        # failed attempt wrote. Inside the container $HOME is /root under --fakeroot, else
+        # _CONTAINER_HOME (see _identity_args); --scratch puts an empty directory over that
+        # path, the host home itself is never mounted.
         self._remove_scratch_dir()
         if self._scratch_base:
             Path(self._scratch_base).mkdir(parents=True, exist_ok=True)
         self._scratch_dir = Path(tempfile.mkdtemp(prefix="singularity_scratch_", dir=self._scratch_base))
-        container_home = "/root" if self._fakeroot else pwd.getpwuid(os.getuid()).pw_dir
+        container_home = "/root" if self._fakeroot else _CONTAINER_HOME
         scratch_args = ["-W", str(self._scratch_dir), "--scratch", "/tmp", "--scratch", container_home]
         # [CUSTOM] singularity_scratch_workdir: the workdir out of the 64 MiB overlay as well.
         workdir = Path(self._workdir)
@@ -1058,6 +1184,7 @@ class SingularityEnvironment(BaseEnvironment):
             "--pid",
             *scratch_args,
             *bind_mounts,
+            *_identity_args(self._staging_dir, self._fakeroot),
         ]
 
     def _bootstrap_cmd(self, server_args: list[str]) -> list[str]:
@@ -1086,7 +1213,7 @@ class SingularityEnvironment(BaseEnvironment):
     def _remove_scratch_dir(self) -> None:
         """[CUSTOM] Delete this container's scratch directory (its /tmp, $HOME and maybe workdir)."""
         if self._scratch_dir is not None:
-            shutil.rmtree(self._scratch_dir, ignore_errors=True)
+            _rmtree_writable(self._scratch_dir)
             self._scratch_dir = None
 
     async def _stream_server_output(self) -> None:
@@ -1301,7 +1428,7 @@ class SingularityEnvironment(BaseEnvironment):
             except Exception:
                 pass
 
-        # [CUSTOM] Network isolation: stop relaying the proxy, remove the sockets and /etc/hosts.
+        # [CUSTOM] Network isolation: stop relaying the proxy, remove the sockets.
         if self._proxy_forwarder is not None:
             await self._proxy_forwarder.close()
             self._proxy_forwarder = None
@@ -1320,7 +1447,9 @@ class SingularityEnvironment(BaseEnvironment):
         # Cleanup staging directory
         if self._staging_dir and self._staging_dir.exists():
             shutil.rmtree(self._staging_dir, ignore_errors=True)
-        self._remove_scratch_dir()
+        # [CUSTOM] In a thread: with the workdir on it, the scratch can hold many files (pip
+        # installs, venvs), and removing them inline would block the event loop for all trials.
+        await asyncio.to_thread(self._remove_scratch_dir)
 
         # [CUSTOM] Per-trial environment metrics for harbor_agent/app.py. Written here because
         # harbor calls stop() after the verifier, so kills in both phases count, and into the
