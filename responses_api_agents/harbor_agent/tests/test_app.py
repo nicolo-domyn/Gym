@@ -12,8 +12,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
 import json
 import tempfile
+import time
 from asyncio import Semaphore
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -24,10 +26,13 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from nemo_gym.openai_utils import NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.server_utils import RUN_DEADLINE_HEADER, RunDeadlineExceeded
 from responses_api_agents.harbor_agent.app import (
     HarborAgent,
     HarborAgentConfig,
     HarborRunRequest,
+    _infra_failure_reason,
+    _run_harbor_job_sync,
 )
 from responses_api_agents.harbor_agent.utils import HarborAgentUtils
 
@@ -404,6 +409,82 @@ class TestApp:
         assert response.responses_create_params.temperature == 0.3
         assert response.responses_create_params.input == []
 
+    # [CUSTOM-RUN-DEADLINE 2026-12-11]
+    @staticmethod
+    def _request_with_deadline(seconds_from_now: float) -> MagicMock:
+        return MagicMock(headers={RUN_DEADLINE_HEADER: str(time.time() + seconds_from_now)})
+
+    async def test_run_masks_a_trial_stopped_at_the_deadline(self):
+        server = _make_server()
+        with _harbor_run_mocks(side_effect=RunDeadlineExceeded("the /run deadline passed (12:00:00)")):
+            response = await server.run(_make_run_request())
+
+        assert response.mask_sample is True
+        assert response.mask_reason.startswith("stopped at the /run deadline")
+        assert response.run_deadline_exceeded == 1
+
+    async def test_run_passes_the_trial_an_earlier_deadline(self):
+        server = _make_server(run_deadline_margin_seconds=100, run_deadline_cleanup_seconds=50)
+        with (
+            _harbor_run_mocks(trajectory=DEFAULT_TRAJECTORY),
+            patch("responses_api_agents.harbor_agent.app.runner_ray_remote") as mock_ray,
+        ):
+            await server.run(_make_run_request(), request=self._request_with_deadline(1000))
+        params = mock_ray.options.return_value.remote.call_args.args[1]
+        assert params["deadline"] == pytest.approx(time.time() + 1000 - 100 - 50, abs=5)
+
+    async def test_run_returns_masked_and_cancels_a_trial_past_the_deadline(self):
+        server = _make_server(run_deadline_margin_seconds=0, run_deadline_cleanup_seconds=0.05)
+
+        async def never_returns(*args, **kwargs):
+            await asyncio.sleep(10)
+
+        with (
+            _harbor_run_mocks(),
+            patch("asyncio.to_thread", side_effect=never_returns),
+            patch("responses_api_agents.harbor_agent.app.ray") as mock_ray,
+        ):
+            response = await server.run(_make_run_request(), request=self._request_with_deadline(0.2))
+
+        assert response.mask_sample is True
+        assert response.response.output == []
+        assert "before the trial stopped" in response.mask_reason
+        mock_ray.cancel.assert_called_once()
+
+    async def test_run_skips_the_trial_when_the_deadline_passed_in_the_queue(self):
+        server = _make_server()
+        with (
+            _harbor_run_mocks(trajectory=DEFAULT_TRAJECTORY),
+            patch("responses_api_agents.harbor_agent.app.runner_ray_remote") as mock_ray,
+        ):
+            response = await server._run(_make_run_request(), worker_deadline=time.time() - 1)
+        mock_ray.options.assert_not_called()
+        assert response.mask_sample is True
+        assert "trial slot" in response.mask_reason
+
+    async def test_run_without_deadline(self):
+        server = _make_server(run_deadline_margin_seconds=None)
+        with (
+            _harbor_run_mocks(trajectory=DEFAULT_TRAJECTORY),
+            patch("responses_api_agents.harbor_agent.app.runner_ray_remote") as mock_ray,
+        ):
+            await server.run(_make_run_request())
+        assert mock_ray.options.return_value.remote.call_args.args[1]["deadline"] is None
+
+    def test_job_is_cancelled_at_the_worker_deadline(self):
+        cleaned_up = []
+
+        async def slow_job(job_config_dict):
+            try:
+                await asyncio.sleep(10)
+            finally:
+                cleaned_up.append(True)  # Harbor's Trial.run() stops the container here
+
+        with patch("responses_api_agents.harbor_agent.app.run_harbor_job", side_effect=slow_job):
+            with pytest.raises(RunDeadlineExceeded):
+                _run_harbor_job_sync({}, deadline=time.time() + 0.05)
+        assert cleaned_up == [True]
+
     @pytest.mark.parametrize(
         "model_name, expected",
         [
@@ -724,3 +805,81 @@ class TestMergeMessageAndReasoning:
     def test_returns_message_when_no_reasoning(self) -> None:
         assert HarborAgentUtils._merge_message_and_reasoning("answer", None) == "answer"
         assert HarborAgentUtils._merge_message_and_reasoning("answer", "") == "answer"
+
+
+class TestInfraFailureReason:
+    """[CUSTOM-HARBOR-MASK-INFRA] Which trials are masked from training."""
+
+    OUTPUT = [{"type": "message"}]
+    AGENT_RAN = {"agent_execution": {"started_at": "2026-12-10T00:00:00Z"}}
+    GRADED = {**AGENT_RAN, "verifier_result": {"rewards": {"reward": 0.0}}, "exception_info": None}
+    INSTALL_FAILED = (
+        "Installing pytest...\n"
+        "Installing test dependencies from /tests/test_requirements.txt...\n"
+        "  Installing: numpy==1.21.0\n"
+        "ERROR: Could not find a version that satisfies the requirement numpy==1.21.0\n"
+        "Warning: Failed to install numpy==1.21.0\n"
+        "Test dependencies installed.\n"
+        "Running pytest...\n"
+        "Some tests failed."
+    )
+
+    def test_graded_trial_is_kept(self) -> None:
+        assert _infra_failure_reason(self.GRADED, self.OUTPUT, 0.0, "Running pytest...") is None
+
+    def test_failed_job_is_masked(self) -> None:
+        assert _infra_failure_reason(None, [], 0.0) is not None
+
+    def test_no_model_output_is_masked(self) -> None:
+        assert _infra_failure_reason(self.GRADED, [], 0.0) is not None
+
+    @pytest.mark.parametrize(
+        "exception_type", ["EnvironmentBuildTimeoutError", "EnvironmentStartTimeoutError", "AgentSetupTimeoutError"]
+    )
+    def test_failure_before_the_agent_started_is_masked(self, exception_type: str) -> None:
+        trial = {
+            "agent_execution": None,
+            "verifier_result": None,
+            "exception_info": {"exception_type": exception_type},
+        }
+        assert exception_type in _infra_failure_reason(trial, self.OUTPUT, 0.0)
+
+    def test_agent_timeout_with_verifier_result_is_kept(self) -> None:
+        trial = {**self.GRADED, "exception_info": {"exception_type": "AgentTimeoutError"}}
+        assert _infra_failure_reason(trial, self.OUTPUT, 0.0) is None
+
+    @pytest.mark.parametrize(
+        "exception_type",
+        [
+            # The agent can cause each of these: a `pip install --user` that shadows a test
+            # dependency, deleted files the tests need, code that hangs the tests.
+            "RewardFileNotFoundError",
+            "RewardFileEmptyError",
+            "VerifierOutputParseError",
+            "VerifierTimeoutError",
+            "AddTestsDirError",
+            "HTTPStatusError",
+            None,
+        ],
+    )
+    def test_failure_after_the_agent_ran_is_kept(self, exception_type) -> None:
+        trial = {**self.AGENT_RAN, "verifier_result": None, "exception_info": {"exception_type": exception_type}}
+        assert _infra_failure_reason(trial, self.OUTPUT, 0.0) is None
+
+    def test_failed_test_requirement_masks_only_a_zero_reward(self) -> None:
+        assert "numpy==1.21.0" in _infra_failure_reason(self.GRADED, self.OUTPUT, 0.0, self.INSTALL_FAILED)
+        assert _infra_failure_reason(self.GRADED, self.OUTPUT, 1.0, self.INSTALL_FAILED) is None
+
+    @pytest.mark.parametrize(
+        "stdout",
+        [
+            # Printed by the agent's code while the tests run.
+            "  Installing: numpy\nRunning pytest...\n  Installing: x\nWarning: Failed to install x\n",
+            # Not the package the runner was installing.
+            "  Installing: numpy==1.21.0\nWarning: Failed to install scipy\nRunning pytest...\n",
+            # Disk full is no longer a marker.
+            "Running pytest...\nOSError: [Errno 28] No space left on device\n",
+        ],
+    )
+    def test_only_the_runners_own_install_failure_masks(self, stdout: str) -> None:
+        assert _infra_failure_reason(self.GRADED, self.OUTPUT, 0.0, stdout) is None

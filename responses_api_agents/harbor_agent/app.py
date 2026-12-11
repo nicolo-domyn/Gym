@@ -17,6 +17,7 @@ import json
 import os
 import re
 import sys
+import time
 from asyncio import Semaphore
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,7 +25,7 @@ from typing import Any, Callable, Optional
 from uuid import uuid4
 
 import ray
-from fastapi import Body, FastAPI
+from fastapi import Body, FastAPI, Request
 from pydantic import BaseModel, ConfigDict
 
 from nemo_gym.base_resources_server import BaseRunRequest, BaseVerifyResponse
@@ -32,6 +33,12 @@ from nemo_gym.base_responses_api_agent import BaseResponsesAPIAgentConfig, Simpl
 from nemo_gym.config_types import ModelServerRef
 from nemo_gym.global_config import get_first_server_config_dict, get_global_config_dict
 from nemo_gym.openai_utils import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.server_utils import (
+    RunDeadlineExceeded,
+    is_run_deadline_exceeded,
+    run_deadline,
+    run_with_deadline,
+)
 from responses_api_agents.harbor_agent.utils import HarborAgentUtils
 
 
@@ -49,6 +56,13 @@ class HarborDatasetSourceConfig(BaseModel):
 
 class HarborAgentConfig(BaseResponsesAPIAgentConfig):
     concurrency: int
+    # [CUSTOM-RUN-DEADLINE 2026-12-11] /run answers this long before the client's deadline
+    # (nemo_gym.server_utils.run_deadline) with a masked result, so the client never times out
+    # while the trial keeps its container and keeps calling the model. None disables it.
+    run_deadline_margin_seconds: Optional[float] = 120.0
+    # The Ray task running the trial is told to stop this long before /run's own deadline, so
+    # that Harbor can stop the container and the task can return first.
+    run_deadline_cleanup_seconds: float = 120.0
 
     # --- Harbor agent settings ---
     # Name of a built-in Harbor agent (e.g. "terminus-2", "claude-code", "aider").
@@ -98,8 +112,8 @@ class HarborAgentConfig(BaseResponsesAPIAgentConfig):
     harbor_jobs_dir: str = "jobs"
     # [CUSTOM] Base directory for this agent's own per-rollout result dumps (see
     # _get_results_output_dir below) -- None preserves the original Path.cwd()-relative
-    # behavior. Set both this and harbor_jobs_dir to absolute paths in our own 
-    # harbor_agent.yaml so future runs keep real, inspectable per-rollout verifier 
+    # behavior. Set both this and harbor_jobs_dir to absolute paths in our own
+    # harbor_agent.yaml so future runs keep real, inspectable per-rollout verifier
     # output (reward, verifier_result, full trajectory) instead of only ever seeing the
     # aggregate reward number.
     harbor_results_dir: Optional[str] = None
@@ -165,18 +179,25 @@ async def run_harbor_job(job_config_dict: dict) -> str:
 _RAY_WORKER_EVENT_LOOP: Optional[asyncio.AbstractEventLoop] = None
 
 
-def _run_harbor_job_sync(job_config_dict: dict) -> str:
+def _run_harbor_job_sync(job_config_dict: dict, deadline: Optional[float] = None) -> str:
     """Synchronous wrapper for run_harbor_job for use in Ray remote.
 
     Ray workers are long-lived processes. Reusing a single event loop per worker
     avoids cross-loop issues with global async state (e.g., LiteLLM logging worker
     queues) when multiple jobs execute sequentially in the same process.
+
+    [CUSTOM-RUN-DEADLINE 2026-12-11] With a deadline (epoch seconds), the job is cancelled
+    when it passes: Harbor's Trial.run() then stops the container in its `finally`, and
+    RunDeadlineExceeded is raised once it has.
     """
     global _RAY_WORKER_EVENT_LOOP
     if _RAY_WORKER_EVENT_LOOP is None or _RAY_WORKER_EVENT_LOOP.is_closed():
         _RAY_WORKER_EVENT_LOOP = asyncio.new_event_loop()
         asyncio.set_event_loop(_RAY_WORKER_EVENT_LOOP)
-    return _RAY_WORKER_EVENT_LOOP.run_until_complete(run_harbor_job(job_config_dict))
+    job = run_harbor_job(job_config_dict)
+    if deadline is not None:
+        job = run_with_deadline(job, deadline)
+    return _RAY_WORKER_EVENT_LOOP.run_until_complete(job)
 
 
 @ray.remote(
@@ -216,6 +237,82 @@ def _container_proxy_env() -> dict[str, str]:
     return {f"SINGULARITYENV_{var}": os.environ[var] for var in _PROXY_ENV_VARS if os.environ.get(var)}
 
 
+# [CUSTOM-HARBOR-MASK-INFRA 2026-12-10] How the datagen-flash test runner (and its hardened
+# copy, _HARDENED_TEST_RUNNER in singularity.py) reports a test requirement it could not
+# install, e.g. a pin with no wheel for the image's Python (numpy==1.21.0 on Python 3.12):
+# "  Installing: <pkg>", pip's own output, then "Warning: Failed to install <pkg>". All of it
+# comes before "Running pytest...", the first line after which the agent's code runs.
+_INSTALLING_PREFIX = "  Installing: "
+_INSTALL_FAILED_PREFIX = "Warning: Failed to install "
+_PYTEST_START_LINE = "Running pytest..."
+
+
+def _failed_test_requirement(verifier_stdout: str) -> Optional[str]:
+    """The test requirement the runner could not install, or None.
+
+    [CUSTOM-HARBOR-MASK-INFRA 2026-12-10] Only the runner's own lines count: the failure line
+    must name the package of the "Installing:" line before it, and only the part of the output
+    before pytest starts is read, so nothing the agent's code prints during the tests matches.
+    """
+    installing = None
+    for line in verifier_stdout.splitlines():
+        if line == _PYTEST_START_LINE:
+            break
+        if line.startswith(_INSTALLING_PREFIX):
+            installing = line[len(_INSTALLING_PREFIX) :]
+        elif installing and line == _INSTALL_FAILED_PREFIX + installing:
+            return installing
+    return None
+
+
+def _infra_failure_reason(
+    trial_result: Optional[dict[str, Any]],
+    output_items: list,
+    reward: float = 0.0,
+    verifier_stdout: Optional[str] = None,
+) -> Optional[str]:
+    """Why this trial's reward says nothing about the policy, or None if it is a real outcome.
+
+    [CUSTOM-HARBOR-MASK-INFRA 2026-12-10] harbor_agent never set `mask_sample`, so every
+    infrastructure failure trained as a genuine reward 0. Worse, a trial with no model output
+    and no `mask_sample` makes NeMo-RL's nemo_gym.py raise "NeMo Gym returned a result with no
+    generation data", which discards the whole group. With `mask_sample` the sample is
+    excluded from the loss and from its group's baseline instead.
+
+    Masked: a job that crashed, a trial with no model output, a trial that failed before the
+    agent started (environment build or start, agent setup), and a zero reward after the
+    runner could not install a test requirement (see _failed_test_requirement). A passing run
+    with that line is kept: the agent may have installed the package itself.
+
+    Not masked: any failure once the agent has run, even one that looks like infrastructure
+    (verifier timeout, missing or empty reward file, unparsable verifier output, no verifier
+    result). The agent can cause each of these, e.g. a `pip install --user` that shadows a
+    test dependency, deleting files the tests need, or code that hangs the tests, and masking
+    them would hide its zeros from training.
+
+    Args:
+        trial_result: The trial's result.json, or None if the job itself failed.
+        output_items: The response items built from the trajectory.
+        reward: The verifier's reward.
+        verifier_stdout: The verifier's test-stdout.txt, if any.
+
+    Returns:
+        A short reason when the sample should be masked, otherwise None.
+    """
+    if trial_result is None:
+        return "the Harbor job failed before writing a trial result"
+    if not output_items:
+        return "the trial produced no model output"
+    if not ((trial_result.get("agent_execution") or {}).get("started_at")):
+        exception_type = (trial_result.get("exception_info") or {}).get("exception_type")
+        return f"the trial failed before the agent started (exception: {exception_type})"
+    if reward <= 0 and verifier_stdout:
+        package = _failed_test_requirement(verifier_stdout)
+        if package is not None:
+            return f"reward 0 after the test requirement {package!r} failed to install"
+    return None
+
+
 class HarborAgent(SimpleResponsesAPIAgent):
     config: HarborAgentConfig
     sem: Semaphore = None
@@ -238,7 +335,48 @@ class HarborAgent(SimpleResponsesAPIAgent):
     async def responses(self, body: NeMoGymResponseCreateParamsNonStreaming = Body()) -> NeMoGymResponse:
         raise NotImplementedError
 
-    async def run(self, body: HarborRunRequest) -> HarborVerifyResponse:
+    async def run(self, body: HarborRunRequest, request: Request = None) -> HarborVerifyResponse:
+        """Run one Harbor trial.
+
+        [CUSTOM-RUN-DEADLINE 2026-12-11] The client (rollout_collection) gives up after
+        CLIENT_TIMEOUT_SECONDS without telling the server, which used to keep running the trial
+        until its own timeouts: holding the container and calling the model, with nothing
+        bounding the semaphore wait, the environment setup, or a timeout multiplier (up to
+        8,100 s in edge-agenticv3-32node-1e-6). The deadline starts now, before the semaphore:
+        the trial's Ray task is stopped run_deadline_cleanup_seconds before it, and if /run is
+        still waiting at the deadline the task is cancelled and a masked result returned.
+        """
+        if self.config.run_deadline_margin_seconds is None:
+            return await self._run(body, worker_deadline=None)
+        deadline = run_deadline(
+            request.headers if request is not None else None, self.config.run_deadline_margin_seconds
+        )
+        try:
+            return await run_with_deadline(
+                self._run(body, worker_deadline=deadline - self.config.run_deadline_cleanup_seconds), deadline
+            )
+        except RunDeadlineExceeded as e:
+            mask_reason = f"{e} before the trial stopped"
+            print(f"[harbor_agent] Masking {body.instance_id} from training: {mask_reason}", flush=True)
+            return self._masked_response(body, mask_reason)
+
+    def _masked_response(self, body: HarborRunRequest, mask_reason: str) -> HarborVerifyResponse:
+        """[CUSTOM-RUN-DEADLINE] A result with no output, masked from training."""
+        response = HarborAgentUtils.get_default_response_object()
+        response["model"] = get_global_config_dict()["policy_model_name"]
+        response["output"] = []
+        return HarborVerifyResponse(
+            responses_create_params=body.responses_create_params,
+            reward=0.0,
+            response=response,
+            instance_id=body.instance_id,
+            metadata={},
+            mask_sample=True,
+            mask_reason=mask_reason,
+            run_deadline_exceeded=1,
+        )
+
+    async def _run(self, body: HarborRunRequest, worker_deadline: Optional[float]) -> HarborVerifyResponse:
         async with self.sem:
             global_config_dict = get_global_config_dict()
 
@@ -269,15 +407,26 @@ class HarborAgent(SimpleResponsesAPIAgent):
                 responses_create_params=responses_create_params,
             )
 
+            run_deadline_error = None
             try:
+                # [CUSTOM-RUN-DEADLINE] No trial at all once the deadline passed in the queue.
+                if worker_deadline is not None and time.time() >= worker_deadline:
+                    raise RunDeadlineExceeded("the /run deadline passed while waiting for a trial slot")
                 params = dict(
                     job_config_dict=job_config_dict,
+                    deadline=worker_deadline,
                 )
                 # options() replaces the decorator's runtime_env: keep py_executable.
                 future = runner_ray_remote.options(
                     runtime_env={"py_executable": sys.executable, "env_vars": _container_proxy_env()},
                 ).remote(_run_harbor_job_sync, params)
-                trial_dir_path = await asyncio.to_thread(ray.get, future)
+                try:
+                    trial_dir_path = await asyncio.to_thread(ray.get, future)
+                except asyncio.CancelledError:
+                    # [CUSTOM-RUN-DEADLINE] /run gave up (see run()): the Ray task did not stop
+                    # in time. Cancelling the await alone would leave it running.
+                    ray.cancel(future)
+                    raise
                 trial_dir = Path(trial_dir_path)
 
                 # Read the trial result (summary: reward, agent_result, verifier_result)
@@ -310,6 +459,12 @@ class HarborAgent(SimpleResponsesAPIAgent):
                 verifier_result = trial_result.get("verifier_result")
                 reward = HarborAgentUtils.extract_reward(verifier_result)
 
+                # [CUSTOM-HARBOR-MASK-INFRA] Read for _infra_failure_reason.
+                verifier_stdout = None
+                verifier_stdout_path = trial_dir / "verifier" / "test-stdout.txt"
+                if verifier_stdout_path.exists():
+                    verifier_stdout = verifier_stdout_path.read_text(errors="replace")
+
                 # Convert Harbor outputs to NeMo Gym response items:
                 # keep rich trajectory details, then overlay rollout token details when present.
                 output_items = HarborAgentUtils.trial_result_to_responses(trial_result, trajectory)
@@ -322,6 +477,8 @@ class HarborAgent(SimpleResponsesAPIAgent):
 
             except Exception as e:
                 print(f"Error running Harbor job: {e}")
+                if is_run_deadline_exceeded(e):
+                    run_deadline_error = str(e)
                 trial_result = None
                 trajectory = None
                 agent_error_flags = {}
@@ -330,6 +487,13 @@ class HarborAgent(SimpleResponsesAPIAgent):
                 input_messages = []
                 usage = None
                 reward = 0.0
+                verifier_stdout = None
+
+            mask_reason = _infra_failure_reason(trial_result, output_items, reward, verifier_stdout)
+            if run_deadline_error is not None:
+                mask_reason = f"stopped at the /run deadline: {run_deadline_error}"
+            if mask_reason is not None:
+                print(f"[harbor_agent] Masking {instance_id} from training: {mask_reason}", flush=True)
 
             response = HarborAgentUtils.get_default_response_object()
             response["model"] = policy_model_name
@@ -356,6 +520,9 @@ class HarborAgent(SimpleResponsesAPIAgent):
                 agent_timeout_error=int(
                     ((trial_result or {}).get("exception_info") or {}).get("exception_type") == "AgentTimeoutError"
                 ),
+                mask_sample=mask_reason is not None,
+                mask_reason=mask_reason,
+                run_deadline_exceeded=int(run_deadline_error is not None),
             )
 
             # Save result to disk (folder = run_id, file = task name)

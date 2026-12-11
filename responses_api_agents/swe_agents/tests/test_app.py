@@ -29,7 +29,7 @@ from nemo_gym.openai_utils import (
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
 )
-from nemo_gym.server_utils import ServerClient
+from nemo_gym.server_utils import CLIENT_TIMEOUT_SECONDS, RUN_DEADLINE_HEADER, RunDeadlineExceeded, ServerClient
 from responses_api_agents.swe_agents.app import (
     ActiveContainerCommand,
     AgentPromptOverride,
@@ -49,6 +49,8 @@ from responses_api_agents.swe_agents.app import (
     SWEBenchWrapperServerConfig,
     SWERebenchDatasetProcessor,
     _compute_mask_sample,
+    _hit_context_limit,
+    _process_with_deadline,
     runner_ray_remote,
     update_metrics,
 )
@@ -414,8 +416,10 @@ class TestComputeMaskSample:
     def test_resolved_via_max_iteration_is_masked(self) -> None:
         assert self._clean(resolved_now=True, agent_error_kind="max_iteration") is True
 
-    def test_resolved_via_context_window_is_masked(self) -> None:
-        assert self._clean(resolved_now=True, agent_error_kind="context_window") is True
+    def test_resolved_via_context_window_keeps_its_reward(self) -> None:
+        # [CUSTOM-SWE-CONTEXT-KEEP-REWARD] As harbor_agent: a resolved episode that filled the
+        # context trains as 1.
+        assert self._clean(resolved_now=True, agent_error_kind="context_window") is False
 
     def test_unresolved_with_max_iteration_not_masked(self) -> None:
         # Condition 1 requires BOTH resolved_now and the error kind -- an unresolved
@@ -429,8 +433,15 @@ class TestComputeMaskSample:
     def test_eval_timed_out_is_masked(self) -> None:
         assert self._clean(eval_timed_out=True) is True
 
-    def test_agent_timed_out_is_masked(self) -> None:
-        assert self._clean(agent_timed_out=True) is True
+    def test_agent_timed_out_is_not_masked(self) -> None:
+        # [CUSTOM-SWE-AGENT-DEADLINE] A hard kill after the agent ran trains as 0, as harbor
+        # trains its post-agent failures: masking it would reward running out the clock.
+        assert self._clean(agent_timed_out=True) is False
+        assert self._clean(agent_timed_out=True, lost_trajectory=True) is True
+
+    def test_wall_clock_timeout_is_graded(self) -> None:
+        assert self._clean(resolved_now=True, agent_error_kind="wall_clock_timeout") is False
+        assert self._clean(resolved_now=False, agent_error_kind="wall_clock_timeout") is False
 
     def test_lost_trajectory_is_masked(self) -> None:
         # The exact bug this item fixes: an agent subprocess crash that produces zero
@@ -441,6 +452,34 @@ class TestComputeMaskSample:
         # Shouldn't happen in practice (an empty trajectory can't resolve), but the OR
         # must not accidentally become conditional on resolved_now being False.
         assert self._clean(resolved_now=True, lost_trajectory=True) is True
+
+
+class TestHitContextLimit:
+    """[CUSTOM-SWE-CONTEXT-LIMIT-FROM-TOKENS] Context overflow detected from token counts."""
+
+    @staticmethod
+    def _assistant(prompt_len: int, generation_len: int) -> dict:
+        return {
+            "role": "assistant",
+            "content": "x",
+            "prompt_token_ids": [0] * prompt_len,
+            "generation_token_ids": [0] * generation_len,
+        }
+
+    def test_generation_filling_the_context_hits_the_limit(self) -> None:
+        messages = [{"role": "user", "content": "task"}, self._assistant(100, 28)]
+        assert _hit_context_limit(messages, 128) is True
+
+    def test_generation_below_the_context_does_not(self) -> None:
+        messages = [{"role": "user", "content": "task"}, self._assistant(100, 27)]
+        assert _hit_context_limit(messages, 128) is False
+
+    def test_messages_without_token_ids_are_ignored(self) -> None:
+        messages = [{"role": "assistant", "content": "x" * 1000}]
+        assert _hit_context_limit(messages, 128) is False
+
+    def test_unset_max_model_len_disables_the_check(self) -> None:
+        assert _hit_context_limit([self._assistant(100, 28)], None) is False
 
 
 ########################################
@@ -893,10 +932,7 @@ class TestSWERebenchDatasetProcessor:
             )
             # "python3" may still appear in explanatory bash comments (harmless), but must not
             # be invoked anywhere in the actual script.
-            assert not any(
-                line.split("#", 1)[0].strip().startswith("python3")
-                for line in result.command.splitlines()
-            )
+            assert not any(line.split("#", 1)[0].strip().startswith("python3") for line in result.command.splitlines())
             assert "/tmp/model_patch.diff" in result.command
             assert f"cp {config.base_mounted_dir}/patch.diff /tmp/model_patch.diff" in result.command
             assert "PATCH_APPLY_RC" in result.command
@@ -1066,6 +1102,23 @@ class TestOpenHandsHarnessProcessor:
             assert result.mode == "agent"
             assert "timeout" in result.command
             assert "run_infer.sh" in self._read_agent_script(config)
+
+    def test_agent_deadline_is_exported_grace_seconds_before_the_timeout(self) -> None:
+        # [CUSTOM-SWE-AGENT-DEADLINE]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config = _make_instance_config(
+                tmpdir, swebench_agent_timeout=2200, swebench_agent_deadline_grace_seconds=300
+            )
+            config.persistent_dir.mkdir(parents=True, exist_ok=True)
+            OpenHandsHarnessProcessor(config=config).get_run_command()
+            assert "export NEMO_GYM_AGENT_DEADLINE=$(( $(date +%s) + 1900 )) && " in self._read_agent_script(config)
+
+    def test_agent_deadline_disabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config = _make_instance_config(tmpdir, swebench_agent_deadline_grace_seconds=0)
+            config.persistent_dir.mkdir(parents=True, exist_ok=True)
+            OpenHandsHarnessProcessor(config=config).get_run_command()
+            assert "NEMO_GYM_AGENT_DEADLINE" not in self._read_agent_script(config)
 
     def _read_agent_script(self, config) -> str:
         # The script is written at persistent_dir / agent_script_{agent_run_id}.sh
@@ -1887,7 +1940,7 @@ class TestSWEBenchWrapperBuildApptainerCommand:
         quoting already protects it), and CIDR entries (unsupported by Java) must be dropped
         rather than passed through as a no-op value (CUSTOM-SWESMITH-JVM-PROXY-NOQUOTE)."""
         wrapper = self._create_wrapper_no_real_setup(monkeypatch)
-        monkeypatch.setenv("HTTPS_PROXY", "http://user:pass@squidward:3128")
+        monkeypatch.setenv("HTTPS_PROXY", "http://user:pass@squidward:3128")  # pragma: allowlist secret
         monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1,192.168.0.0/16")
         with tempfile.TemporaryDirectory() as tmpdir:
             params = self._make_swesmith_params(tmpdir)
@@ -1912,7 +1965,7 @@ class TestSWEBenchWrapperBuildApptainerCommand:
         """JAVA_TOOL_OPTIONS must never be set for SWE-smith: every JVM invocation echoes it to
         stdout, leaking the proxy password into trajectories/logs (CUSTOM-SWESMITH-JVM-PROXY)."""
         wrapper = self._create_wrapper_no_real_setup(monkeypatch)
-        monkeypatch.setenv("HTTPS_PROXY", "http://user:secretpass@squidward:3128")
+        monkeypatch.setenv("HTTPS_PROXY", "http://user:secretpass@squidward:3128")  # pragma: allowlist secret
         monkeypatch.delenv("NO_PROXY", raising=False)
         with tempfile.TemporaryDirectory() as tmpdir:
             params = self._make_swesmith_params(tmpdir)
@@ -2299,7 +2352,7 @@ class TestSWEBenchWrapperRun:
             },
         )
 
-        with patch.object(SWEBenchWrapper, "responses", new_callable=AsyncMock, return_value=mock_response):
+        with patch.object(SWEBenchWrapper, "_responses", new_callable=AsyncMock, return_value=mock_response):
             from nemo_gym.base_resources_server import BaseRunRequest
 
             body = BaseRunRequest(
@@ -2341,7 +2394,7 @@ class TestSWEBenchWrapperRun:
             },
         )
 
-        with patch.object(SWEBenchWrapper, "responses", new_callable=AsyncMock, return_value=mock_response):
+        with patch.object(SWEBenchWrapper, "_responses", new_callable=AsyncMock, return_value=mock_response):
             from nemo_gym.base_resources_server import BaseRunRequest
 
             body = BaseRunRequest(
@@ -2362,6 +2415,119 @@ class TestSWEBenchWrapperRun:
             result = await wrapper.run(body)
             assert isinstance(result, SWEBenchVerifyResponse)
             assert result.reward == 0.0
+
+    # [CUSTOM-RUN-DEADLINE 2026-12-11]
+    @staticmethod
+    def _deadline_wrapper(monkeypatch) -> SWEBenchWrapper:
+        """A wrapper without the OpenHands/harness setup _create_wrapper runs: run() needs none."""
+        monkeypatch.setattr(
+            swe_app, "get_global_config_dict", MagicMock(return_value=OmegaConf.create({"policy_model_name": "p"}))
+        )
+        monkeypatch.setattr(SWEBenchWrapper, "model_post_init", lambda self, context: None)
+        wrapper = SWEBenchWrapper(config=_minimal_server_config(), server_client=MagicMock(spec=ServerClient))
+        wrapper._sem = asyncio.Semaphore(1)
+        return wrapper
+
+    @staticmethod
+    def _run_body():
+        from nemo_gym.base_resources_server import BaseRunRequest
+
+        return BaseRunRequest(
+            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(
+                model="test-model", input=[], metadata={"instance_id": "test-1"}
+            )
+        )
+
+    @pytest.mark.asyncio
+    async def test_run_masks_a_rollout_stopped_at_the_worker_deadline(self, monkeypatch) -> None:
+        wrapper = self._deadline_wrapper(monkeypatch)
+        ray_error = Exception("ray task error")
+        ray_error.cause = RunDeadlineExceeded("the /run deadline passed (12:00:00)")
+        with patch.object(SWEBenchWrapper, "_responses", new_callable=AsyncMock, side_effect=ray_error) as responses:
+            result = await wrapper.run(self._run_body())
+
+        assert result.mask_sample is True
+        assert result.run_deadline_exceeded is True
+        assert result.reward == 0.0
+        assert result.response.output == []
+        worker_deadline = responses.await_args.args[1]
+        assert worker_deadline == pytest.approx(
+            time.time()
+            + CLIENT_TIMEOUT_SECONDS
+            - wrapper.config.run_deadline_margin_seconds
+            - wrapper.config.run_deadline_cleanup_seconds,
+            abs=5,
+        )
+
+    @pytest.mark.asyncio
+    async def test_run_returns_masked_when_the_rollout_outlives_the_deadline(self, monkeypatch) -> None:
+        wrapper = self._deadline_wrapper(monkeypatch)
+        wrapper.config.run_deadline_margin_seconds = 0
+
+        async def never_returns(*args, **kwargs):
+            await asyncio.sleep(10)
+
+        request = MagicMock(headers={RUN_DEADLINE_HEADER: str(time.time() + 0.1)})
+        with patch.object(SWEBenchWrapper, "_responses", side_effect=never_returns):
+            result = await wrapper.run(self._run_body(), request=request)
+        assert result.mask_sample is True
+        assert result.run_deadline_exceeded is True
+
+    @pytest.mark.asyncio
+    async def test_run_reraises_other_errors(self, monkeypatch) -> None:
+        wrapper = self._deadline_wrapper(monkeypatch)
+        with patch.object(SWEBenchWrapper, "_responses", new_callable=AsyncMock, side_effect=ValueError("boom")):
+            with pytest.raises(ValueError, match="boom"):
+                await wrapper.run(self._run_body())
+
+    @pytest.mark.asyncio
+    async def test_run_without_deadline(self, monkeypatch) -> None:
+        wrapper = self._deadline_wrapper(monkeypatch)
+        wrapper.config.run_deadline_margin_seconds = None
+        with patch.object(
+            SWEBenchWrapper, "_responses", new_callable=AsyncMock, side_effect=ValueError("boom")
+        ) as responses:
+            with pytest.raises(ValueError):
+                await wrapper.run(self._run_body())
+        assert responses.await_args.args[1] is None
+
+    @pytest.mark.asyncio
+    async def test_inner_responses_skips_the_rollout_when_the_deadline_passed(self, monkeypatch) -> None:
+        wrapper = self._deadline_wrapper(monkeypatch)
+        with patch.object(swe_app, "runner_ray_remote") as runner:
+            with pytest.raises(RunDeadlineExceeded, match="rollout slot"):
+                await wrapper._inner_responses(MagicMock(), MagicMock(), worker_deadline=time.time() - 1)
+        runner.options.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_worker_kills_its_containers_at_the_deadline(self) -> None:
+        run_oh = MagicMock()
+
+        async def slow():
+            await asyncio.sleep(10)
+
+        run_oh.process_single_datapoint = slow
+        run_oh.kill_active_commands = AsyncMock()
+        with pytest.raises(RunDeadlineExceeded):
+            await _process_with_deadline(run_oh, time.time() + 0.05)
+        run_oh.kill_active_commands.assert_awaited_once()
+
+        run_oh.process_single_datapoint = AsyncMock(return_value="report.json")
+        assert await _process_with_deadline(run_oh, None) == "report.json"
+
+    @pytest.mark.asyncio
+    async def test_kill_active_commands_kills_only_running_ones(self, tmp_path) -> None:
+        run_oh = RunOpenHandsAgent(config=_make_instance_config(str(tmp_path)))
+        running, finished = MagicMock(returncode=None), MagicMock(returncode=0)
+        for process in (running, finished):
+            run_oh._active_commands.append(
+                ActiveContainerCommand.model_construct(
+                    process=process, log_file=MagicMock(), log_file_path=tmp_path / "log"
+                )
+            )
+        with patch.object(swe_app, "_kill_and_reap_process", new_callable=AsyncMock) as kill:
+            await run_oh.kill_active_commands()
+        assert [c.args[0] for c in kill.await_args_list] == [running]
 
 
 ########################################

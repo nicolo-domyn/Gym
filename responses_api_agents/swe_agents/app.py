@@ -39,9 +39,10 @@ from xml.sax.saxutils import escape
 
 import ray
 import tomlkit
+from fastapi import Request
 from gprof2dot import main as gprof2dot_main
 from openai.types.responses.function_tool import FunctionTool
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 from pydot import graph_from_dot_file
 
 from nemo_gym import PARENT_DIR
@@ -61,6 +62,12 @@ from nemo_gym.openai_utils import (
     NeMoGymResponseCreateParamsNonStreaming,
 )
 from nemo_gym.profiling import Profiler
+from nemo_gym.server_utils import (
+    RunDeadlineExceeded,
+    is_run_deadline_exceeded,
+    run_deadline,
+    run_with_deadline,
+)
 from nemo_gym.vm_launcher import ensure_vm, run_in_vm
 from responses_api_models.vllm_model.app import VLLMConverter, split_responses_input_output_items
 
@@ -128,10 +135,10 @@ class SWEBenchWrapperConfig(BaseResponsesAPIAgentConfig):
 
     # [CUSTOM-VM-SIDECAR 2026-10-27] SWE-Gym/R2E-Gym/SWE-smith/SWE-rebench-V1/SWE-rebench-V2
     # images are built with root-owned content. To circumvent this, run them from inside a VM,
-    # where we are root. 
+    # where we are root.
     # In detail,the  apptainer command is run inside a per-node QEMU/KVM VM sidecar (see
     # nemo_gym/vm_launcher.py). We only create one persistent VM per node, shared across every
-    # rollout happening in that node -- see vm_launcher.py's module docstring for the full 
+    # rollout happening in that node -- see vm_launcher.py's module docstring for the full
     # lifecycle description of the VM.
     vm_golden_image_dir: Optional[str] = Field(
         default=None,
@@ -157,6 +164,33 @@ class SWEBenchWrapperConfig(BaseResponsesAPIAgentConfig):
     swebench_tests_timeout: int = Field(default=30 * 60, description="Timeout for running tests (seconds)")
 
     swebench_agent_timeout: int = Field(default=45 * 60, description="Timeout for running the agent (seconds)")
+
+    # [CUSTOM-SWE-AGENT-DEADLINE 2026-12-11] see setup_scripts/patch_openhands_agent_deadline.py.
+    swebench_agent_deadline_grace_seconds: int = Field(
+        default=300,
+        description=(
+            "How long before swebench_agent_timeout OpenHands stops the agent itself, so that it "
+            "still extracts the git patch and the episode is graded instead of killed. Must cover "
+            "complete_runtime()'s patch extraction. 0 or less disables the soft deadline."
+        ),
+    )
+
+    # [CUSTOM-RUN-DEADLINE 2026-12-11] see SWEBenchWrapper.run().
+    run_deadline_margin_seconds: Optional[float] = Field(
+        default=120.0,
+        description=(
+            "/run answers this long before the client's deadline (nemo_gym.server_utils."
+            "run_deadline) with a masked result, so the client never times out while the "
+            "rollout keeps its containers and keeps calling the model. None disables it."
+        ),
+    )
+    run_deadline_cleanup_seconds: float = Field(
+        default=120.0,
+        description=(
+            "The Ray task running the rollout is told to stop this long before /run's own "
+            "deadline, so that it can kill its containers and return first."
+        ),
+    )
 
     apptainer_memory_limit_mb: int = Field(
         default=32 * 1024, description="Memory limit for the apptainer container (MB)"
@@ -188,7 +222,10 @@ class SWEBenchWrapperConfig(BaseResponsesAPIAgentConfig):
             "Real generation context cap (chars/tokens), matching policy.max_total_sequence_length. "
             "When set, enables a pre-flight token-budget check in OpenHands' NemoGymClient before "
             "sending each completion request, to fail a rollout cleanly. Dangerous since a failed"
-            "rollout gets a 0 reward via a synthetic `finish` call and is hard to detect."
+            "rollout gets a 0 reward via a synthetic `finish` call and is hard to detect. "
+            "[CUSTOM-SWE-CONTEXT-LIMIT-FROM-TOKENS 2026-12-10] The pinned OpenHands fork has no "
+            "such pre-flight check; this value is used instead to detect, from the trajectory's "
+            "token counts, an episode whose context filled up (see _hit_context_limit)."
         ),
     )
 
@@ -320,7 +357,7 @@ class SWEBenchMetrics(BaseModel):
 
     # Failure-mode signals used to decide mask_sample downstream.
     # agent_error_kind is one of: "max_iteration", "context_window",
-    # "stuck_in_loop", "other", or None if the agent finished cleanly.
+    # "stuck_in_loop", "wall_clock_timeout", "other", or None if the agent finished cleanly.
     agent_error_kind: Optional[str] = None
     agent_timed_out: Optional[bool] = None
     eval_timed_out: Optional[bool] = None
@@ -345,6 +382,8 @@ class SWEBenchMetrics(BaseModel):
     # ever read it. Moved here so it round-trips through metrics_fpath (update_metrics /
     # model_validate_json) into the real response -- see run()'s **metrics.model_dump().
     mask_sample: Optional[bool] = None
+    # [CUSTOM-RUN-DEADLINE 2026-12-11] The rollout was stopped at the /run deadline and masked.
+    run_deadline_exceeded: Optional[bool] = None
 
     # Profiling time metrics to report
     ray_queue_time: Optional[float] = None
@@ -360,7 +399,9 @@ class SWEBenchMetrics(BaseModel):
 
 
 class SWEBenchVerifyResponse(SWEBenchMetrics, BaseVerifyResponse):
-    instance_config: SWEBenchWrapperInstanceConfig
+    # [CUSTOM-RUN-DEADLINE] None for a rollout stopped at the /run deadline before its
+    # parameters were built.
+    instance_config: Optional[SWEBenchWrapperInstanceConfig] = None
 
 
 ########################################
@@ -704,7 +745,7 @@ EVAL_HARNESS_COMMIT={eval_harness_commit} \\
             f'date +"%s.%N" > {self.config.final_eval_apptainer_spinup_timestamp_mounted_fpath} && '
             f"{self._get_command_sleep_until_predictions_file()} && "
             # [CUSTOM-R2EGYM-EVAL-BASECOMMIT 2026-10-11] the vendored
-            # src/r2egym/agenthub/run/run_local_evaluation.py never resets /testbed 
+            # src/r2egym/agenthub/run/run_local_evaluation.py never resets /testbed
             # itself -- it applies the model's patch via a plain `git apply` against
             # whatever commit the container already is on. Unlike agent mode, eval mode
             # never invokes that harness at all, so /testbed was left at the base image's raw
@@ -719,7 +760,7 @@ EVAL_HARNESS_COMMIT={eval_harness_commit} \\
             # pattern: `${TMPDIR:-/tmp}` picks up `_build_apptainer_command`'s real, Lustre-backed
             # scratch dir instead of silently overwriting its `-H`-provided $HOME with a fresh dir
             # back on the tiny 64MB overlay.
-            f"export HOME=$(mktemp -d \"${{TMPDIR:-/tmp}}/r2egym_eval_home.XXXXXX\") && "
+            f'export HOME=$(mktemp -d "${{TMPDIR:-/tmp}}/r2egym_eval_home.XXXXXX") && '
             f"cd /testbed && git config --global --add safe.directory '*' && "
             f"git reset --hard && git checkout --detach "
             f"$(git rev-parse --verify {base_commit}^{{commit}}) && "
@@ -764,7 +805,7 @@ class SWESmithDatasetProcessor(BaseDatasetHarnessProcessor):
         # validated against (was "HEAD"): an un-pinned upstream move could silently change
         # swesmith/profiles/cpp.py's layout (see _is_native_cpp_or_c_profile in
         # swesmith_eval_driver.py) or grading behavior without us noticing.
-        eval_harness_commit = "9b74ac08118a85c39c356802f7961893af73e07f"
+        eval_harness_commit = "9b74ac08118a85c39c356802f7961893af73e07f"  # pragma: allowlist secret
 
         setup_dir = self.parent_dir / "swe_swesmith_setup"
 
@@ -1201,9 +1242,7 @@ printf '{{"_test_completed": true, "exit_code": %d}}\\n' $TEST_EXIT \
         # of whether `git apply` actually succeeded. Read the real exit code the eval script
         # records (get_run_command's PATCH_APPLY_RC); a missing file counts as a failed apply.
         patch_apply_rc_path = report_path.parent / "patch_apply_rc"
-        patch_successfully_applied = (
-            patch_apply_rc_path.exists() and patch_apply_rc_path.read_text().strip() == "0"
-        )
+        patch_successfully_applied = patch_apply_rc_path.exists() and patch_apply_rc_path.read_text().strip() == "0"
 
         instance_id = self.config.instance_id
         instance_dict = json.loads(self.config.problem_info["instance_dict"])
@@ -1440,9 +1479,9 @@ class OpenHandsHarnessProcessor(BaseDatasetHarnessProcessor):
 
             # [CUSTOM-OPENHANDS-VENV-CHECK 2026-10-14] Previously just checked that
             # .venv/bin/python exists. Howevr an interrupted `poetry install` left `python`
-            # present but other dependencies not available, causing `ModuleNotFoundError` 
+            # present but other dependencies not available, causing `ModuleNotFoundError`
             # when importing inside OpenHands.
-            # Mirrors the real-import-check pattern 
+            # Mirrors the real-import-check pattern
             # R2EGymDatasetProcessor/SWESmithDatasetProcessor.setup() already use above.
             # [CUSTOM-OPENHANDS-VENV-CHECK-PPTX 2026-10-15] Added `pptx` after another
             # `ModuleNotFoundError`. Fixed by adding a second `poetry install` pass in
@@ -1467,6 +1506,25 @@ class OpenHandsHarnessProcessor(BaseDatasetHarnessProcessor):
                 )
                 if result.returncode == 0:
                     print(f"OpenHands already set up at {setup_dir}", flush=True)
+                    # [CUSTOM-SWESMITH-HIDE-HISTORY 2026-12-10] openhands.sh (and so every
+                    # patch_openhands_*.py) only runs on a fresh setup, so an existing setup
+                    # would keep leaking SWE-smith answers through git history. These patches
+                    # only edit evaluation/ (read from Lustre, not from an image) and are
+                    # idempotent, so apply them here too.
+                    # [CUSTOM-SWE-AGENT-DEADLINE 2026-12-11] Same for the agent deadline.
+                    for patch_script in (
+                        "patch_openhands_swesmith_hide_history.py",
+                        "patch_openhands_agent_deadline.py",
+                    ):
+                        self._run_setup_command(
+                            shlex.join(
+                                [
+                                    sys.executable,
+                                    str(self.parent_dir / "setup_scripts" / patch_script),
+                                    str(openhands_dir),
+                                ]
+                            )
+                        )
                     self._require_openhands_images_ready(setup_dir)
                     return setup_dir
 
@@ -1574,7 +1632,7 @@ AGENT_FRAMEWORK_COMMIT={self.config.agent_framework_commit} \\
             crypto_fix_cmd = (
                 # [CUSTOM-TMPDIR-SCRATCH 2026-10-19] ${TMPDIR:-/tmp}, not a literal /tmp -- same
                 # overlay-size reasoning as OpenHandsHarnessProcessor's/R2E-Gym's HOME fixes above.
-                "_crypto_fix_dir=$(mktemp -d \"${TMPDIR:-/tmp}/crypto_fix_XXXXXX\") && "
+                '_crypto_fix_dir=$(mktemp -d "${TMPDIR:-/tmp}/crypto_fix_XXXXXX") && '
                 "/openhands_setup/OpenHands/.venv/bin/python -m pip install "
                 "    --target=$_crypto_fix_dir "
                 "    --index-url https://pypi.org/simple "
@@ -1600,7 +1658,17 @@ AGENT_FRAMEWORK_COMMIT={self.config.agent_framework_commit} \\
 
         workspace_check_cmd = ""
 
+        # [CUSTOM-SWE-AGENT-DEADLINE 2026-12-11] The absolute time at which OpenHands stops the
+        # agent and extracts its patch (patch_openhands_agent_deadline.py), grace seconds before
+        # the hard `timeout` below kills the whole run. The script starts with that timeout.
+        deadline_after = self.config.swebench_agent_timeout - self.config.swebench_agent_deadline_grace_seconds
+        if self.config.swebench_agent_deadline_grace_seconds > 0 and deadline_after > 0:
+            agent_deadline_cmd = f"export NEMO_GYM_AGENT_DEADLINE=$(( $(date +%s) + {deadline_after} )) && "
+        else:
+            agent_deadline_cmd = ""
+
         agent_main_cmd = (
+            f"{agent_deadline_cmd}"
             f"{workspace_check_cmd}"
             # Add miniforge bin to PATH (for tmux, node, poetry, etc.)
             "mkdir -p /tmp/ && "
@@ -1608,7 +1676,7 @@ AGENT_FRAMEWORK_COMMIT={self.config.agent_framework_commit} \\
             # Our apptainer invocation uses --cleanenv, so $USER is unset inside the container.
             # OpenHands' LocalRuntime (openhands/runtime/utils/command.py) falls back to the
             # hardcoded username "root" whenever override_username/$USER/$RUNTIME_USERNAME are
-            # all unset. Since we e have no root privileges here (no --fakeroot available in 
+            # all unset. Since we e have no root privileges here (no --fakeroot available in
             # Leonardo), this breaks things. SU_TO_USER=false is OpenHands' flag to avoid using
             # root-privilege commands such as `su`.
             "export SU_TO_USER=false && "
@@ -1636,7 +1704,7 @@ AGENT_FRAMEWORK_COMMIT={self.config.agent_framework_commit} \\
             f"export NEMO_GYM_CONFIG_DICT={self.config.ng_global_config_dict_str} && "
             f"export NEMO_GYM_MODEL_SERVER_NAME={self.config.model_server_name} &&"
             # [CUSTOM-CONTEXT-OVERFLOW-PREFLIGHT 2026-10-11] see the field docstring on
-            # SWEBenchWrapperConfig.max_model_len above for the usage of 
+            # SWEBenchWrapperConfig.max_model_len above for the usage of
             # NEMO_GYM_MAX_MODEL_LEN and NEMO_GYM_PREFLIGHT_HEADROOM_TOKENS.
             f"export NEMO_GYM_MAX_MODEL_LEN={self.config.max_model_len or ''} &&"
             f"export NEMO_GYM_PREFLIGHT_HEADROOM_TOKENS={self.config.preflight_headroom_tokens} &&"
@@ -1712,6 +1780,10 @@ def _classify_agent_error(err: Optional[str]) -> Optional[str]:
     if not err:
         return None
     s = str(err)
+    # [CUSTOM-SWE-AGENT-DEADLINE 2026-12-11] AGENT_DEADLINE_ERROR of
+    # patch_openhands_agent_deadline.py: the agent was stopped at its wall-clock deadline.
+    if "NemoGymAgentDeadline" in s:
+        return "wall_clock_timeout"
     if "maximum iteration" in s:
         return "max_iteration"
     if "ContextWindow" in s or "context window" in s.lower():
@@ -1722,7 +1794,7 @@ def _classify_agent_error(err: Optional[str]) -> Optional[str]:
 
 
 # [CUSTOM-R2EGYM-EVAL-ISOLATION 2026-10-09] R2E-Gym's own per-instance images ship these two
-# files baked in at image-BUILD time: they are R2E-Gym's own infra (how-to-install / 
+# files baked in at image-BUILD time: they are R2E-Gym's own infra (how-to-install /
 # how-to-run-tests helpers).
 #
 # The bug this works around: OpenHands' own patch extraction
@@ -1774,16 +1846,31 @@ def _container_proxy_env() -> dict[str, str]:
     },
     num_cpus=0.1,
 )
-def runner_ray_remote(params_dict: dict[str, Any]) -> Optional[Path]:
+def runner_ray_remote(params_dict: dict[str, Any], deadline: Optional[float] = None) -> Optional[Path]:
     # For some reason Ray may not pick up the proper model fields if we don't rebuild the model here. Very strange.
     SWEBenchWrapperInstanceConfig.model_rebuild(force=True)
     RunOpenHandsAgent.model_rebuild(force=True)
 
     params = SWEBenchWrapperInstanceConfig.model_validate(params_dict)
     run_oh = RunOpenHandsAgent(config=params)
-    report_file = asyncio.run(run_oh.process_single_datapoint())
+    report_file = asyncio.run(_process_with_deadline(run_oh, deadline))
 
     return report_file
+
+
+async def _process_with_deadline(run_oh: "RunOpenHandsAgent", deadline: Optional[float]) -> Optional[Path]:
+    """[CUSTOM-RUN-DEADLINE 2026-12-11] process_single_datapoint(), stopped at `deadline` (epoch s).
+
+    At the deadline the rollout is cancelled, its containers are killed, and
+    RunDeadlineExceeded is raised.
+    """
+    if deadline is None:
+        return await run_oh.process_single_datapoint()
+    try:
+        return await run_with_deadline(run_oh.process_single_datapoint(), deadline)
+    except RunDeadlineExceeded:
+        await run_oh.kill_active_commands()
+        raise
 
 
 def read_metrics_dict(metrics_fpath: Path) -> Dict[str, Any]:
@@ -1828,6 +1915,33 @@ def update_metrics(metrics_fpath: Path, update_dict: Dict[str, Any]) -> None:
     os.replace(tmp_fpath, metrics_fpath)
 
 
+def _hit_context_limit(messages: List[Dict[str, Any]], max_model_len: Optional[int]) -> bool:
+    """Whether any generation in the trajectory filled the whole context window.
+
+    [CUSTOM-SWE-CONTEXT-LIMIT-FROM-TOKENS 2026-12-10] _classify_agent_error only recognizes a
+    context overflow by its error text, and in practice that text never arrives: the pinned
+    OpenHands fork (87fbbca) has no reader for NEMO_GYM_MAX_MODEL_LEN, and vllm_model turns
+    vLLM's 400 "maximum context length" rejection into an empty completion with
+    finish_reason="length" instead of an error. In run edge-agenticv3-32node-1e-6, all 1,186
+    SWE rollouts cut off mid-generation ended at exactly max_model_len (131,072) tokens, were
+    classified "other". The token counts are the reliable signal, so read them directly; the
+    result is recorded as agent_error_kind="context_window" in the metrics. It does not mask
+    the sample (see _compute_mask_sample). Returns False when max_model_len is not set.
+    """
+    if not max_model_len:
+        return False
+    for message in messages:
+        if message.get("role") != "assistant":
+            continue
+        prompt_token_ids = message.get("prompt_token_ids")
+        generation_token_ids = message.get("generation_token_ids")
+        if prompt_token_ids is None or generation_token_ids is None:
+            continue
+        if len(prompt_token_ids) + len(generation_token_ids) >= max_model_len:
+            return True
+    return False
+
+
 def _compute_mask_sample(
     resolved_now: bool,
     agent_error_kind: Optional[str],
@@ -1839,10 +1953,18 @@ def _compute_mask_sample(
 ) -> bool:
     """Decide whether to mask this sample from the GRPO gradient.
 
-    1) Patch passed eval but agent did not actually submit (hit max-turns or blew the
-       context window) -- the reward is accidental.
+    1) Patch passed eval but agent did not actually submit (hit max-turns) -- the reward
+       is accidental. [CUSTOM-SWE-CONTEXT-KEEP-REWARD 2026-12-11] Not when the context
+       window filled up: harbor_agent keeps the verifier's reward in that case
+       (CUSTOM-CONTEXT-FULL), so a resolved episode trains as 1 in both agents.
     2) Final eval step timed out -- reward is unreliable.
-    3) Agent itself timed out (wall-clock) -- mask regardless of resolved.
+    [CUSTOM-SWE-AGENT-DEADLINE 2026-12-11] A wall-clock agent timeout no longer masks (it used
+    to, whatever the outcome). OpenHands now stops the agent at a soft deadline and the patch
+    it left is graded (agent_error_kind="wall_clock_timeout"), as harbor grades what the agent
+    left after AgentTimeoutError. If the hard timeout still kills the run, the episode has no
+    patch and trains as 0 (agent_timed_out=True), unless no trajectory was recovered at all
+    (4). Masking either case would let an episode heading for 0 leave the loss by running out
+    the clock. agent_timed_out is still taken, and recorded in the metrics, but ignored here.
     4) [CUSTOM-SWE-LOST-TRAJECTORY-MASK 2026-11-27] No trajectory was recovered at all
        (chat_completions_trajectory empty -- see get_openhands_trajectory_from_completions's
        own fail-open "no completions file" paths, e.g. the agent subprocess crashed before
@@ -1873,9 +1995,8 @@ def _compute_mask_sample(
     trajectory to exercise end-to-end.
     """
     return (
-        (resolved_now and agent_error_kind in ("max_iteration", "context_window"))
+        (resolved_now and agent_error_kind == "max_iteration")
         or eval_timed_out
-        or agent_timed_out
         or lost_trajectory
         or bool(rebuild_infra_suspected)
         or skip_reason == "completions_exist_no_result"
@@ -1904,6 +2025,18 @@ class ActiveContainerCommand(BaseModel):
 
 class RunOpenHandsAgent(BaseModel):
     config: SWEBenchWrapperInstanceConfig
+    # [CUSTOM-RUN-DEADLINE] Every container command started, for kill_active_commands().
+    _active_commands: List[ActiveContainerCommand] = PrivateAttr(default_factory=list)
+
+    async def kill_active_commands(self) -> None:
+        """[CUSTOM-RUN-DEADLINE 2026-12-11] Kill the container commands still running.
+
+        process_single_datapoint() only kills a command on its own timeouts and errors; once it
+        is cancelled at the /run deadline, nothing else would stop the agent and eval containers.
+        """
+        for active_command in self._active_commands:
+            if active_command.process.returncode is None:
+                await self._kill_active_command(active_command)
 
     def _openhands_dir_copy_from_host(self, output_file_path: Optional[str]) -> Optional[str]:
         data_point = self.config.problem_info
@@ -1978,7 +2111,7 @@ class RunOpenHandsAgent(BaseModel):
                 if os.environ.get(var)
             }
             # [CUSTOM-VM-SIDECAR-BLOCKDEV 2026-10-28] Every dataset harness's own venv is imaged
-            # as a dedicated read-only block device: these can be though of as basically 
+            # as a dedicated read-only block device: these can be though of as basically
             # "pre-compiled disks" that are attached to the VM and contain all the files needed
             # for the harness to work.
             # Each image shadows ONLY its venv/.venv dir, NOT the whole setup dir.
@@ -2015,7 +2148,9 @@ class RunOpenHandsAgent(BaseModel):
         else:
             process = await asyncio.create_subprocess_shell(apptainer_cmd, stdout=log_file, stderr=log_file)
 
-        return ActiveContainerCommand(process=process, log_file=log_file, log_file_path=log_file_path)
+        active_command = ActiveContainerCommand(process=process, log_file=log_file, log_file_path=log_file_path)
+        self._active_commands.append(active_command)
+        return active_command
 
     async def _finish_container_command(
         self, active_command: ActiveContainerCommand, command: ExecuteContainerCommandArgs
@@ -2069,7 +2204,9 @@ class RunOpenHandsAgent(BaseModel):
             )
 
     async def _kill_active_command(self, active_command: ActiveContainerCommand) -> None:
-        await _kill_and_reap_process(active_command.process, context=f"container command for {self.config.instance_id}")
+        await _kill_and_reap_process(
+            active_command.process, context=f"container command for {self.config.instance_id}"
+        )
         active_command.log_file.close()
 
     async def process_single_datapoint(self) -> Optional[Path]:
@@ -2330,7 +2467,9 @@ def _find_sif_normalized(container_dir: str, image_stem: str) -> list[str]:
 # within it, it's genuinely D-state-stuck -- stop awaiting it (the orphan is leaked at the OS
 # level, but that's strictly better than the coroutine, its semaphore slot, and its trainer slot
 # being leaked right along with it) and let the caller treat this attempt as failed/retryable.
-async def _kill_and_reap_process(process: asyncio.subprocess.Process, context: str, grace_seconds: float = 15.0) -> bool:
+async def _kill_and_reap_process(
+    process: asyncio.subprocess.Process, context: str, grace_seconds: float = 15.0
+) -> bool:
     """Kill `process` and wait up to `grace_seconds` for it to actually exit.
 
     Returns True if the process was reaped, False if it's still alive after the grace period
@@ -2472,8 +2611,8 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
         dataset_name = data_point["dataset_name"]
 
         if isinstance(container_formatters, dict):
-            # [CUSTOM-CONTAINER-FORMATTER-DICT 2026-10-21] Assign each row to its category 
-            # via it dataset_name. Raise if the category is missing from the 
+            # [CUSTOM-CONTAINER-FORMATTER-DICT 2026-10-21] Assign each row to its category
+            # via it dataset_name. Raise if the category is missing from the
             # container_formatters dict.
             if "SWE-smith" in dataset_name:
                 category = "SWE-smith"
@@ -2589,7 +2728,7 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
                     return container_name
 
             # [CUSTOM-R2EGYM-SIFPULLKIT-NAMING 2026-10-14] Some other images are pulled
-            # and named via their own sif_slug() (e.g. "namanjain12-pillow_final-5dfe5f0f....sif"), 
+            # and named via their own sif_slug() (e.g. "namanjain12-pillow_final-5dfe5f0f....sif"),
             # NOT the "<repo>_final_<hash>.sif" convention the transform above expects.
             # Here we use another logic: strip a dotted/colon-bearing registry host, replace
             # every non [a-zA-Z0-9._-] run with a single "-", then try and match.
@@ -2657,7 +2796,7 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
     # [CUSTOM-VM-SIDECAR 2026-10-27] SWE-Gym, R2E-Gym, SWE-smith, SWE-rebench-V1, and
     # SWE-rebench-V2 now run their apptainer command inside the per-node VM sidecar as
     # real root (see nemo_gym/vm_launcher.py and _uses_vm_sidecar below), so those paths
-    # are directly writable. 
+    # are directly writable.
     # One small quirk: R2E-Gym's held-out tests (/r2e_tests) must stay invisible to the
     # AGENT, so do an explicit empty-dir bind mount in agent mode.
     def _vm_task_integrity_mount_args(
@@ -2814,9 +2953,7 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
                 if parsed_proxy_for_settings.hostname:
                     no_proxy_val_for_settings = os.environ.get("NO_PROXY") or os.environ.get("no_proxy")
                     non_proxy_hosts_for_settings = "|".join(
-                        h.strip()
-                        for h in (no_proxy_val_for_settings or "").split(",")
-                        if h.strip() and "/" not in h
+                        h.strip() for h in (no_proxy_val_for_settings or "").split(",") if h.strip() and "/" not in h
                     )
                     proxy_entries = []
                     for scheme in ("http", "https"):
@@ -2834,9 +2971,7 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
                     maven_settings_xml = (
                         '<?xml version="1.0" encoding="UTF-8"?>\n'
                         '<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0">\n'
-                        "  <proxies>"
-                        + "".join(proxy_entries)
-                        + "\n  </proxies>\n</settings>\n"
+                        "  <proxies>" + "".join(proxy_entries) + "\n  </proxies>\n</settings>\n"
                     )
                     maven_settings_path = params.persistent_dir / f"maven_settings_{command.mode}.xml"
                     maven_settings_path.write_text(maven_settings_xml)
@@ -2885,9 +3020,7 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
             workspace_dir_name = f"{instance_dict.get('repo', '')}__{instance_dict.get('version', '')}".replace(
                 "/", "__"
             )
-            container_commands.append(
-                f"mkdir -p /workspace && cp -a /testbed /workspace/{workspace_dir_name} || true"
-            )
+            container_commands.append(f"mkdir -p /workspace && cp -a /testbed /workspace/{workspace_dir_name} || true")
 
         if command.mode == "agent" and "R2E-Gym" in data_point["dataset_name"]:
             # Remove R2E-Gym test-related files.
@@ -2920,9 +3053,7 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
         # agent-mode's /r2e_tests hide mount lands here. Mode-specific fields kept (agent
         # and eval get independently-computed mounts) even though only one dataset/mode
         # combination populates them today, to avoid agent/eval cross-contamination.
-        mount_args.extend(
-            params.eval_copy_out_mount_args if command.mode == "eval" else params.copy_out_mount_args
-        )
+        mount_args.extend(params.eval_copy_out_mount_args if command.mode == "eval" else params.copy_out_mount_args)
 
         mount_args.append(f"--mount type=bind,src={dataset_path_to_mount},dst=/root/dataset/data.jsonl")
 
@@ -2989,9 +3120,7 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
                     no_proxy_val = os.environ.get("NO_PROXY") or os.environ.get("no_proxy")
                     if no_proxy_val:
                         non_proxy_hosts = "|".join(
-                            h.strip()
-                            for h in no_proxy_val.split(",")
-                            if h.strip() and "/" not in h
+                            h.strip() for h in no_proxy_val.split(",") if h.strip() and "/" not in h
                         )
                         if non_proxy_hosts:
                             proxy_props.append(f"-Dhttp.nonProxyHosts={non_proxy_hosts}")
@@ -3276,13 +3405,18 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
         return params, dataset_processor
 
     async def responses(self, body: NeMoGymResponseCreateParamsNonStreaming = Body()) -> NeMoGymResponse:
+        return await self._responses(body)
+
+    async def _responses(
+        self, body: NeMoGymResponseCreateParamsNonStreaming, worker_deadline: Optional[float] = None
+    ) -> NeMoGymResponse:
         params, dataset_processor = await self._setup_params(body)
 
         with (params.persistent_dir / "params.json").open("w") as f:
             f.write(params.model_dump_json(indent=4))
 
         try:
-            return await self._inner_responses(params, dataset_processor)
+            return await self._inner_responses(params, dataset_processor, worker_deadline)
         except Exception as e:
             # [CUSTOM-SWE-TRACEBACK-DIR-RACE 2026-12-01] persistent_dir can be gone or not-yet-
             # visible by the time an exception from _inner_responses's Ray remote task comes
@@ -3299,12 +3433,25 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
             raise e
 
     async def _inner_responses(
-        self, params: SWEBenchWrapperInstanceConfig, dataset_processor: BaseDatasetHarnessProcessor
+        self,
+        params: SWEBenchWrapperInstanceConfig,
+        dataset_processor: BaseDatasetHarnessProcessor,
+        worker_deadline: Optional[float] = None,
     ) -> NeMoGymResponse:
+        # [CUSTOM-RUN-DEADLINE] No rollout at all once the deadline passed in the queue.
+        if worker_deadline is not None and time.time() >= worker_deadline:
+            raise RunDeadlineExceeded("the /run deadline passed while waiting for a rollout slot")
         # options() replaces the decorator's runtime_env: keep py_executable
-        maybe_report_file = await runner_ray_remote.options(
+        future = runner_ray_remote.options(
             runtime_env={"py_executable": sys.executable, "env_vars": _container_proxy_env()},
-        ).remote(params.model_dump())
+        ).remote(params.model_dump(), worker_deadline)
+        try:
+            maybe_report_file = await future
+        except asyncio.CancelledError:
+            # [CUSTOM-RUN-DEADLINE] /run gave up (see run()): the Ray task did not stop in time.
+            # Cancelling the await alone would leave it running.
+            ray.cancel(future)
+            raise
         metrics_to_update = dict()
 
         if maybe_report_file:
@@ -3320,29 +3467,16 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
             # when a C/C++ rebuild failed with the model's patch applied AND the same rebuild
             # also failed against the golden (bug-patch-only) state -- see
             # _golden_rebuild_also_fails. Absent for every other dataset/outcome.
-            metrics_to_update["rebuild_infra_suspected"] = report[params.instance_id].get(
-                "rebuild_infra_suspected"
-            )
+            metrics_to_update["rebuild_infra_suspected"] = report[params.instance_id].get("rebuild_infra_suspected")
         else:
             metrics_to_update["resolved"] = False
 
-        # Decide whether to mask this sample from the GRPO gradient.
-        # 1) Patch passed eval but agent did not actually submit (hit max-turns
-        #    or blew the context window) — the reward is accidental.
-        # 2) Final eval step timed out — reward is unreliable.
-        # 3) Agent itself timed out (wall-clock) — mask regardless of resolved.
-        persisted_metrics = SWEBenchMetrics.model_validate(read_metrics_dict(params.metrics_fpath))
-        resolved_now = metrics_to_update.get("resolved", False)
-        agent_error_kind = persisted_metrics.agent_error_kind
-        eval_timed_out = bool(persisted_metrics.eval_timed_out)
-        agent_timed_out = bool(persisted_metrics.agent_timed_out)
-        if (
-            (resolved_now and agent_error_kind in ("max_iteration", "context_window"))
-            or eval_timed_out
-            or agent_timed_out
-        ):
-            params.mask_sample = True
-
+        # [CUSTOM-SWE-MASK-SAMPLE-STALE 2026-12-10] A leftover copy of the mask decision used to
+        # sit here and set `params.mask_sample = True`. SWEBenchWrapperInstanceConfig has no such
+        # field since CUSTOM-SWE-MASK-SAMPLE moved it to SWEBenchMetrics, so pydantic raised
+        # ValueError on every agent timeout, eval timeout, and resolved-after-max-iteration or
+        # context-window episode: the /run returned 500 and the async collector discarded the
+        # whole group of 8 instead of masking the one sample. The decision is made once, below.
         trajectories_dir = params.persistent_dir / "trajectories"
         chat_completions_trajectory, chat_completions_tools = self.get_openhands_trajectory_from_completions(
             trajectories_dir, params.instance_id
@@ -3357,10 +3491,15 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
         input_items, output_items = split_responses_input_output_items(responses_items)
 
         # Decide whether to mask this sample from the GRPO gradient.
-        persisted_metrics = SWEBenchMetrics.model_validate_json(params.metrics_fpath.read_text())
+        persisted_metrics = SWEBenchMetrics.model_validate(read_metrics_dict(params.metrics_fpath))
+        agent_error_kind = persisted_metrics.agent_error_kind
+        # [CUSTOM-SWE-CONTEXT-LIMIT-FROM-TOKENS 2026-12-10] see _hit_context_limit.
+        if _hit_context_limit(chat_completions_trajectory, params.max_model_len):
+            agent_error_kind = "context_window"
+            metrics_to_update["agent_error_kind"] = agent_error_kind
         metrics_to_update["mask_sample"] = _compute_mask_sample(
             resolved_now=metrics_to_update.get("resolved", False),
-            agent_error_kind=persisted_metrics.agent_error_kind,
+            agent_error_kind=agent_error_kind,
             eval_timed_out=bool(persisted_metrics.eval_timed_out),
             agent_timed_out=bool(persisted_metrics.agent_timed_out),
             lost_trajectory=len(output_items) == 0,
@@ -3389,12 +3528,61 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
             },
         )
 
-    async def run(self, body: BaseRunRequest) -> SWEBenchVerifyResponse:
+    async def run(self, body: BaseRunRequest, request: Request = None) -> SWEBenchVerifyResponse:
+        """Run one SWE rollout.
+
+        [CUSTOM-RUN-DEADLINE 2026-12-11] The client (rollout_collection) gives up after
+        CLIENT_TIMEOUT_SECONDS without telling the server, which used to keep running the
+        rollout until its own timeouts: holding the containers and calling the model, with
+        nothing bounding the semaphore wait or the setup. The deadline starts now, before the
+        semaphore: the Ray task is stopped run_deadline_cleanup_seconds before it (killing its
+        containers), and if /run is still waiting at the deadline the task is cancelled. Either
+        way the rollout comes back masked.
+        """
+        if self.config.run_deadline_margin_seconds is None:
+            return await self._run(body, worker_deadline=None)
+        deadline = run_deadline(
+            request.headers if request is not None else None, self.config.run_deadline_margin_seconds
+        )
+        try:
+            return await run_with_deadline(
+                self._run(body, worker_deadline=deadline - self.config.run_deadline_cleanup_seconds), deadline
+            )
+        except RunDeadlineExceeded as e:
+            return self._deadline_response(body, f"{e} before the rollout stopped")
+        except Exception as e:
+            if is_run_deadline_exceeded(e):
+                return self._deadline_response(body, str(e))
+            raise
+
+    def _deadline_response(self, body: BaseRunRequest, reason: str) -> SWEBenchVerifyResponse:
+        """[CUSTOM-RUN-DEADLINE] A result with no output, masked from training."""
+        instance_id = (body.responses_create_params.metadata or {}).get("instance_id")
+        print(f"[swe_agents] Masking {instance_id} from training: stopped at the /run deadline: {reason}", flush=True)
+        response = NeMoGymResponse(
+            id=f"swebench-{instance_id}",
+            created_at=int(time.time()),
+            model=body.responses_create_params.model or get_global_config_dict()["policy_model_name"],
+            object="response",
+            output=[],
+            parallel_tool_calls=True,
+            tool_choice="auto",
+            tools=[],
+        )
+        return SWEBenchVerifyResponse(
+            responses_create_params=body.responses_create_params,
+            response=response,
+            reward=0.0,
+            mask_sample=True,
+            run_deadline_exceeded=True,
+        )
+
+    async def _run(self, body: BaseRunRequest, worker_deadline: Optional[float]) -> SWEBenchVerifyResponse:
         async with self._sem:
             body.responses_create_params.parallel_tool_calls = True
             body.responses_create_params.tool_choice = "auto"
 
-            response = await self.responses(body.responses_create_params)
+            response = await self._responses(body.responses_create_params, worker_deadline)
 
             metadata, response.metadata = response.metadata, None
             responses_create_params = body.responses_create_params.model_dump() | {
