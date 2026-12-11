@@ -216,8 +216,8 @@ _CONTAINER_USER = "user"
 _CONTAINER_HOME = f"/home/{_CONTAINER_USER}"
 
 # [CUSTOM] Shell startup files the bootstrap copies into the container's $HOME (the per-trial
-# scratch). The images' /etc/bash.bashrc sets PS1 to `\u@\h:\w\$ `, so the model read the host
-# user and node (e.g. `mmilesi0@lrdn0035:/app$`) in every observation. A login shell (tmux runs
+# scratch). The images' /etc/bash.bashrc sets PS1 to `\u@\h:\w\$ `, which would show the host
+# user and node (`<user>@<node>:/app$`) in every observation. A login shell (tmux runs
 # `bash --login`) reads ~/.bash_profile after /etc/profile, an interactive non-login shell reads
 # ~/.bashrc after /etc/bash.bashrc: both end with this prompt. "user", not "root": a root prompt
 # invites apt-get and writes to /usr, which fail without --fakeroot.
@@ -555,9 +555,9 @@ class SingularityEnvironment(BaseEnvironment):
             directories can then be removed by job id.
         singularity_scratch_workdir: [CUSTOM] Put the workdir on that scratch directory too
             (default False). The bootstrap copies the task's files into the workdir, and the
-            agent writes its outputs there: in the overlay, a 5001 x 1001 CSV already failed
-            with ENOSPC. Only for images that ship nothing in the workdir (true of the harbor
-            category images, whose /app is empty): --scratch hides what the image has there.
+            agent writes its outputs there: large files fill the overlay (ENOSPC). Only for
+            images that ship nothing in the workdir (true of the harbor category images,
+            whose /app is empty): --scratch hides what the image has there.
             Ignored when the workdir is / or already lies under /tmp or $HOME.
         singularity_network_isolation: [CUSTOM] Run every container in its own network
             namespace with only loopback (default True; see _start_isolated_server). The

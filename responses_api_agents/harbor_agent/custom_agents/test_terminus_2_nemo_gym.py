@@ -81,25 +81,25 @@ def test_attach_routed_experts_skips_steps_without_rollout_details():
 def test_redact_identity_mount_table():
     """The cluster user in the host side of the binds (mountinfo, findmnt) becomes the container's user."""
     mountinfo = (
-        "812 790 0:52 /fast/BOOST_EUROPA/jdoe/harbor_scratch/123/singularity_scratch_x/scratch/app /app rw\n"
-        "813 790 0:52 /fast/BOOST_EUROPA/jdoe/harbor_jobs/t1/agent /logs/agent rw\n"
+        "812 790 0:52 /scratch/project/jdoe/harbor_scratch/123/singularity_scratch_x/scratch/app /app rw\n"
+        "813 790 0:52 /scratch/project/jdoe/harbor_jobs/t1/agent /logs/agent rw\n"
     )
-    assert redact_identity(mountinfo, "jdoe", "lrdn0001") == mountinfo.replace("/jdoe/", "/user/")
+    assert redact_identity(mountinfo, "jdoe", "node0001") == mountinfo.replace("/jdoe/", "/user/")
 
 
 def test_redact_identity_full_hostname_and_short_name():
-    text = "TARGET SOURCE\n/app lrdn0001.leonardo.local:/fast[/x]\nnode lrdn0001"
-    assert redact_identity(text, "jdoe", "lrdn0001.leonardo.local") == (
-        "TARGET SOURCE\n/app sandbox:/fast[/x]\nnode sandbox"
+    text = "TARGET SOURCE\n/app node0001.cluster.local:/scratch[/x]\nnode node0001"
+    assert redact_identity(text, "jdoe", "node0001.cluster.local") == (
+        "TARGET SOURCE\n/app sandbox:/scratch[/x]\nnode sandbox"
     )
 
 
 def test_redact_identity_leaves_longer_words_and_neutral_names_alone():
-    text = "user@sandbox:/app$ echo jdoex xjdoe jdoe-x lrdn00012"
-    assert redact_identity(text, "jdoe", "lrdn0001") == text
+    text = "user@sandbox:/app$ echo jdoex xjdoe jdoe-x node00012"
+    assert redact_identity(text, "jdoe", "node0001") == text
     assert redact_identity("root@x:/# ls /root", "root", None) == "root@x:/# ls /root"
     assert redact_identity("localhost:8000", None, "localhost") == "localhost:8000"
-    assert redact_identity("", "jdoe", "lrdn0001") == ""
+    assert redact_identity("", "jdoe", "node0001") == ""
 
 
 def test_redacting_session_hides_this_process_identity():
@@ -107,8 +107,8 @@ def test_redacting_session_hides_this_process_identity():
     session = _RedactingTmuxSession.__new__(_RedactingTmuxSession)
     with patch.object(TmuxSession, "__init__", return_value=None):
         _RedactingTmuxSession.__init__(session)
-    session._redact_user, session._redact_hostname = "jdoe", "lrdn0001"
-    with patch.object(TmuxSession, "capture_pane", AsyncMock(return_value="/jdoe/harbor_scratch on lrdn0001")):
+    session._redact_user, session._redact_hostname = "jdoe", "node0001"
+    with patch.object(TmuxSession, "capture_pane", AsyncMock(return_value="/jdoe/harbor_scratch on node0001")):
         assert asyncio.run(session.capture_pane(capture_entire=True)) == "/user/harbor_scratch on sandbox"
 
 

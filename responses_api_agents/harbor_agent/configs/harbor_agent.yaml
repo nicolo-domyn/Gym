@@ -87,8 +87,8 @@ harbor_agent:
         singularity_network_isolation: true
         # [CUSTOM] Each container's /tmp, $HOME and workdir (/app) live in a fresh directory
         # under singularity_scratch_dir, removed when the container stops, instead of in the
-        # 64 MiB --writable-tmpfs overlay (64 ENOSPC trials in the 2026-12-03 filter pass).
-        # On Lustre, not the default $TMPDIR: on booster nodes that is a 10 GB RAM tmpfs
+        # 64 MiB --writable-tmpfs overlay, which large task files or test-dependency installs
+        # fill (ENOSPC). On Lustre, not the default $TMPDIR, which on some nodes is a RAM tmpfs
         # shared by every container of the node. The category images' /app is empty, so
         # putting it on the scratch hides nothing. One subdirectory per SLURM job: a killed job
         # never stops its containers, and its directories can then be removed by job id.
