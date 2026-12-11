@@ -1852,9 +1852,9 @@ def _hit_context_limit(messages: List[Dict[str, Any]], max_model_len: Optional[i
     vLLM's 400 "maximum context length" rejection into an empty completion with
     finish_reason="length" instead of an error. In run edge-agenticv3-32node-1e-6, all 1,186
     SWE rollouts cut off mid-generation ended at exactly max_model_len (131,072) tokens, were
-    classified "other", and were never masked; 143 of them were still graded resolved
-    (reward 1) on a patch written before the runaway generation. The token counts are the
-    reliable signal, so read them directly. Returns False when max_model_len is not set.
+    classified "other". The token counts are the reliable signal, so read them directly; the
+    result is recorded as agent_error_kind="context_window" in the metrics. It does not mask
+    the sample (see _compute_mask_sample). Returns False when max_model_len is not set.
     """
     if not max_model_len:
         return False
@@ -1881,8 +1881,10 @@ def _compute_mask_sample(
 ) -> bool:
     """Decide whether to mask this sample from the GRPO gradient.
 
-    1) Patch passed eval but agent did not actually submit (hit max-turns or blew the
-       context window) -- the reward is accidental.
+    1) Patch passed eval but agent did not actually submit (hit max-turns) -- the reward
+       is accidental. [CUSTOM-SWE-CONTEXT-KEEP-REWARD 2026-12-11] Not when the context
+       window filled up: harbor_agent keeps the verifier's reward in that case
+       (CUSTOM-CONTEXT-FULL), so a resolved episode trains as 1 in both agents.
     2) Final eval step timed out -- reward is unreliable.
     3) Agent itself timed out (wall-clock) -- mask regardless of resolved.
     4) [CUSTOM-SWE-LOST-TRAJECTORY-MASK 2026-11-27] No trajectory was recovered at all
@@ -1915,7 +1917,7 @@ def _compute_mask_sample(
     trajectory to exercise end-to-end.
     """
     return (
-        (resolved_now and agent_error_kind in ("max_iteration", "context_window"))
+        (resolved_now and agent_error_kind == "max_iteration")
         or eval_timed_out
         or agent_timed_out
         or lost_trajectory

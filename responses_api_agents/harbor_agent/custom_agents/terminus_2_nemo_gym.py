@@ -13,96 +13,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
-import getpass
 import json
-import re
-import socket
 import time
 from pathlib import Path
 from typing import Any, Literal
 
 from harbor.agents.terminus_2.terminus_2 import Terminus2
-from harbor.agents.terminus_2.tmux_session import TmuxSession
 from harbor.environments.base import BaseEnvironment
 from harbor.llms.base import BaseLLM
 from harbor.models.agent.context import AgentContext
-from harbor.models.trial.paths import EnvironmentPaths
 
 from responses_api_agents.harbor_agent.custom_agents.llms.nemo_gym_llm import NemoGymLLM
 from responses_api_agents.harbor_agent.custom_envs.singularity.singularity import MemoryLimitExceededError
-
-
-# [CUSTOM-HARBOR-REDACT-IDENTITY 2026-12-10] What the cluster user name and node host name
-# are shown as in the terminal screens the model reads.
-REDACTED_USER = "agent"
-REDACTED_HOST = "sandbox"
-
-
-def redact_identity(text: str, user: str | None, hostname: str | None) -> str:
-    """Replace the cluster user and node names in terminal text with neutral ones.
-
-    [CUSTOM-HARBOR-REDACT-IDENTITY 2026-12-10] Without --fakeroot the container runs as the
-    real cluster user on the node's own UTS namespace, so the shell prompt in every screen
-    the model reads was e.g. `jdoe@lrdn0001:/app$`, and the same names showed up in
-    `ls -l` owners and home-directory paths. That puts a real person's user name and the
-    node name into the training data. Both names become fixed placeholders
-    (`agent@sandbox:/app$`). The user name is left alone when it is root (the --fakeroot
-    case), which identifies nobody.
-
-    Args:
-        text: Terminal text (a captured pane).
-        user: The user name inside the container, or None if unknown.
-        hostname: The host name inside the container, or None if unknown.
-
-    Returns:
-        The text with each whole-word occurrence of the names replaced.
-    """
-    if not text:
-        return text
-    hosts = set()
-    if hostname and hostname != "localhost":
-        hosts = {hostname, hostname.split(".")[0]}
-    # Longest first, so the full name is replaced before its first label.
-    for host in sorted(hosts, key=len, reverse=True):
-        text = re.sub(rf"(?<![\w-]){re.escape(host)}(?![\w-])", REDACTED_HOST, text)
-    if user and user != "root":
-        text = re.sub(rf"(?<![\w.-]){re.escape(user)}(?![\w-])", REDACTED_USER, text)
-    return text
-
-
-class _RedactingTmuxSession(TmuxSession):
-    """TmuxSession whose captured panes go through redact_identity.
-
-    Every terminal screen or incremental output Terminus2 shows the model comes from
-    capture_pane (get_incremental_output, the summarization prompts, the episode-0 state).
-    """
-
-    def __init__(self, *args: Any, user: str | None = None, hostname: str | None = None, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self._redact_user = user
-        self._redact_hostname = hostname
-
-    async def capture_pane(self, capture_entire: bool = False) -> str:
-        return redact_identity(
-            await super().capture_pane(capture_entire=capture_entire), self._redact_user, self._redact_hostname
-        )
-
-
-async def _container_identity(environment: BaseEnvironment) -> tuple[str | None, str | None]:
-    """The user and host names a shell prompt inside the container would show.
-
-    Falls back to this process's own user and host names, which are the container's
-    without --fakeroot (the containers run on this node, as this user).
-    """
-    user, hostname = getpass.getuser(), socket.gethostname()
-    try:
-        result = await environment.exec("id -un 2>/dev/null; hostname 2>/dev/null || cat /proc/sys/kernel/hostname")
-        lines = [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
-        if result.return_code == 0 and len(lines) >= 2:
-            user, hostname = lines[0], lines[1]
-    except Exception:
-        pass
-    return user, hostname
 
 
 class Terminus2NemoGym(Terminus2):
@@ -185,33 +107,6 @@ class Terminus2NemoGym(Terminus2):
             *args,
             **kwargs,
         )
-
-    async def setup(self, environment: BaseEnvironment) -> None:
-        """Terminus2.setup (harbor 9dddd797b) with a session that redacts the user and host names.
-
-        [CUSTOM-HARBOR-REDACT-IDENTITY 2026-12-10] Same steps as the parent, except the
-        TmuxSession is a _RedactingTmuxSession: see redact_identity.
-        """
-        if self._record_terminal_session:
-            local_recording_path = environment.trial_paths.agent_dir / "recording.cast"
-            remote_recording_path = EnvironmentPaths.agent_dir / "recording.cast"
-        else:
-            local_recording_path = None
-            remote_recording_path = None
-
-        user, hostname = await _container_identity(environment)
-        self._session = _RedactingTmuxSession(
-            session_name=self.name(),
-            environment=environment,
-            logging_path=EnvironmentPaths.agent_dir / "terminus_2.pane",
-            local_asciinema_recording_path=local_recording_path,
-            remote_asciinema_recording_path=remote_recording_path,
-            pane_width=self._tmux_pane_width,
-            pane_height=self._tmux_pane_height,
-            user=user,
-            hostname=hostname,
-        )
-        await self._session.start()
 
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
         """Override run() to gracefully handle agent errors.

@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 
+from nemo_gym.base_resources_server import BaseSeedSessionRequest
 from nemo_gym.config_types import ResourcesServerRef
 from nemo_gym.server_utils import ServerClient
 from resources_servers.brave_search.app import (
@@ -206,18 +207,77 @@ class TestApp:
                 0.0,
                 False,
             ),
+            # Errors the policy can cause are not an outage, even if Brave echoes the query.
+            (
+                [("search", '{"search_results":"Error: 422 Unprocessable Entity\\n{\\"q\\": \\"fetch failed\\"}"}')],
+                0.0,
+                False,
+            ),
+            ([("search", '{"search_results":"Error: Unexpected error - Input validation error: query"}')], 0.0, False),
             # Only browse failed, or no tool at all: not an outage.
             ([("browse", '{"page_content":"Error: Unexpected error = 404"}')], 0.0, False),
             ([], 0.0, False),
         ],
     )
-    async def test_verify_masks_zero_reward_when_every_search_failed(self, calls, reward, masked) -> None:
+    async def test_verify_masks_zero_reward_when_every_search_hit_an_outage(self, calls, reward, masked) -> None:
         server = BraveSearchResourcesServer(config=self._config(), server_client=MagicMock(spec=ServerClient))
         answer = "\\boxed{C}" if reward else "\\boxed{D}"
         request = self._verify_request(expected_answer="C", assistant_text=answer, tool_items=self._tool_items(*calls))
         result = await server.verify(request)
         assert result.reward == reward
         assert result.mask_sample is masked
+
+    @staticmethod
+    def _search_server(config, results):
+        """A server whose MCP search returns `results` in turn: (is_error, text) pairs."""
+        server = BraveSearchResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+        server._mcp_session = MagicMock()
+        server._mcp_session.call_tool = AsyncMock(
+            side_effect=[SimpleNamespace(isError=e, content=[SimpleNamespace(text=t)]) for e, t in results]
+        )
+        return server
+
+    async def test_seed_session_passes_when_preflight_search_works(self) -> None:
+        server = self._search_server(self._config(), [(False, "[1] Wikipedia (wikipedia.org)")])
+        response = await server.seed_session(BaseSeedSessionRequest())
+        assert response.mask_sample is False
+        server._mcp_session.call_tool.assert_awaited_once_with(
+            "brave_web_search", {"query": "wikipedia", "count": server.config.max_results}
+        )
+
+    @pytest.mark.parametrize("result", [(True, "fetch failed"), (True, "429 Too Many Requests"), (False, "")])
+    async def test_seed_session_masks_when_preflight_search_fails(self, result) -> None:
+        server = self._search_server(self._config(), [result])
+        response = await server.seed_session(BaseSeedSessionRequest())
+        assert response.mask_sample is True
+        assert response.mask_reason.startswith("search pre-flight failed")
+
+    async def test_seed_session_reuses_preflight_within_ttl(self) -> None:
+        server = self._search_server(self._config(), [(True, "fetch failed"), (False, "[1] ok")])
+        assert (await server.seed_session(BaseSeedSessionRequest())).mask_sample is True
+        assert (await server.seed_session(BaseSeedSessionRequest())).mask_sample is True
+        server._preflight_checked_at -= server.config.search_preflight_ttl_sec
+        assert (await server.seed_session(BaseSeedSessionRequest())).mask_sample is False
+        assert server._mcp_session.call_tool.await_count == 2
+
+    async def test_seed_session_masks_when_preflight_search_hangs(self) -> None:
+        config = self._config().model_copy(update={"search_preflight_timeout_sec": 0.01})
+        server = BraveSearchResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+
+        async def hang(*args, **kwargs):
+            await asyncio.sleep(10)
+
+        server._mcp_session = MagicMock()
+        server._mcp_session.call_tool = hang
+        response = await server.seed_session(BaseSeedSessionRequest())
+        assert response.mask_sample is True
+        assert "no answer within" in response.mask_reason
+
+    async def test_seed_session_without_preflight(self) -> None:
+        config = self._config().model_copy(update={"search_preflight_enabled": False})
+        server = self._search_server(config, [])
+        assert (await server.seed_session(BaseSeedSessionRequest())).mask_sample is False
+        server._mcp_session.call_tool.assert_not_awaited()
 
     async def test_verify_raises_on_unknown_verifier_type(self) -> None:
         server = BraveSearchResourcesServer(config=self._config(), server_client=MagicMock(spec=ServerClient))

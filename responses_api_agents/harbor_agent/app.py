@@ -216,30 +216,32 @@ def _container_proxy_env() -> dict[str, str]:
     return {f"SINGULARITYENV_{var}": os.environ[var] for var in _PROXY_ENV_VARS if os.environ.get(var)}
 
 
-# [CUSTOM-HARBOR-MASK-INFRA 2026-12-10] Harbor trial exceptions (harbor/trial/trial.py,
-# harbor/verifier/verifier.py at the pinned commit) that mean the environment or the
-# verifier failed, not the agent. AgentTimeoutError is not here: the verifier still grades
-# what the agent left, which is a real outcome.
-_INFRA_EXCEPTION_TYPES = frozenset(
-    {
-        "EnvironmentBuildTimeoutError",
-        "EnvironmentStartTimeoutError",
-        "AgentSetupTimeoutError",
-        "VerifierTimeoutError",
-        "AddTestsDirError",
-        "DownloadVerifierDirError",
-        "VerifierOutputParseError",
-        "RewardFileNotFoundError",
-        "RewardFileEmptyError",
-    }
-)
+# [CUSTOM-HARBOR-MASK-INFRA 2026-12-10] How the datagen-flash test runner (and its hardened
+# copy, _HARDENED_TEST_RUNNER in singularity.py) reports a test requirement it could not
+# install, e.g. a pin with no wheel for the image's Python (numpy==1.21.0 on Python 3.12):
+# "  Installing: <pkg>", pip's own output, then "Warning: Failed to install <pkg>". All of it
+# comes before "Running pytest...", the first line after which the agent's code runs.
+_INSTALLING_PREFIX = "  Installing: "
+_INSTALL_FAILED_PREFIX = "Warning: Failed to install "
+_PYTEST_START_LINE = "Running pytest..."
 
 
-# [CUSTOM-HARBOR-MASK-INFRA 2026-12-10] Lines in the verifier's output that mean its own
-# environment was broken. The first is printed by the datagen-flash test runner (and its
-# hardened copy, see singularity.py) when a test requirement cannot be installed, e.g. a pin
-# with no wheel for the image's Python (numpy==1.21.0 on Python 3.12).
-_VERIFIER_INFRA_MARKERS = ("Warning: Failed to install", "No space left on device")
+def _failed_test_requirement(verifier_stdout: str) -> Optional[str]:
+    """The test requirement the runner could not install, or None.
+
+    [CUSTOM-HARBOR-MASK-INFRA 2026-12-10] Only the runner's own lines count: the failure line
+    must name the package of the "Installing:" line before it, and only the part of the output
+    before pytest starts is read, so nothing the agent's code prints during the tests matches.
+    """
+    installing = None
+    for line in verifier_stdout.splitlines():
+        if line == _PYTEST_START_LINE:
+            break
+        if line.startswith(_INSTALLING_PREFIX):
+            installing = line[len(_INSTALLING_PREFIX) :]
+        elif installing and line == _INSTALL_FAILED_PREFIX + installing:
+            return installing
+    return None
 
 
 def _infra_failure_reason(
@@ -251,15 +253,21 @@ def _infra_failure_reason(
     """Why this trial's reward says nothing about the policy, or None if it is a real outcome.
 
     [CUSTOM-HARBOR-MASK-INFRA 2026-12-10] harbor_agent never set `mask_sample`, so every
-    infrastructure failure trained as a genuine reward 0: a job that crashed, a container
-    that never started, a verifier that timed out or never wrote its reward file. Worse, a
-    trial with no model output and no `mask_sample` makes NeMo-RL's nemo_gym.py raise "NeMo
-    Gym returned a result with no generation data", which discards the whole group. With
-    `mask_sample` the sample is excluded from the loss and from its group's baseline instead.
+    infrastructure failure trained as a genuine reward 0. Worse, a trial with no model output
+    and no `mask_sample` makes NeMo-RL's nemo_gym.py raise "NeMo Gym returned a result with no
+    generation data", which discards the whole group. With `mask_sample` the sample is
+    excluded from the loss and from its group's baseline instead.
 
-    A zero reward whose verifier output shows it could not install a test requirement or ran
-    out of disk is masked too: the tests then fail whatever the agent did. A passing run with
-    the same lines is kept (the agent may have installed the package itself).
+    Masked: a job that crashed, a trial with no model output, a trial that failed before the
+    agent started (environment build or start, agent setup), and a zero reward after the
+    runner could not install a test requirement (see _failed_test_requirement). A passing run
+    with that line is kept: the agent may have installed the package itself.
+
+    Not masked: any failure once the agent has run, even one that looks like infrastructure
+    (verifier timeout, missing or empty reward file, unparsable verifier output, no verifier
+    result). The agent can cause each of these, e.g. a `pip install --user` that shadows a
+    test dependency, deleting files the tests need, or code that hangs the tests, and masking
+    them would hide its zeros from training.
 
     Args:
         trial_result: The trial's result.json, or None if the job itself failed.
@@ -274,16 +282,13 @@ def _infra_failure_reason(
         return "the Harbor job failed before writing a trial result"
     if not output_items:
         return "the trial produced no model output"
-    exception_type = (trial_result.get("exception_info") or {}).get("exception_type")
-    if exception_type in _INFRA_EXCEPTION_TYPES:
-        return f"trial failed with {exception_type}"
-    verifier_disabled = bool((((trial_result.get("config") or {}).get("verifier")) or {}).get("disable"))
-    if trial_result.get("verifier_result") is None and not verifier_disabled:
-        return f"the verifier produced no result (exception: {exception_type})"
+    if not ((trial_result.get("agent_execution") or {}).get("started_at")):
+        exception_type = (trial_result.get("exception_info") or {}).get("exception_type")
+        return f"the trial failed before the agent started (exception: {exception_type})"
     if reward <= 0 and verifier_stdout:
-        for marker in _VERIFIER_INFRA_MARKERS:
-            if marker in verifier_stdout:
-                return f"reward 0 with {marker!r} in the verifier output"
+        package = _failed_test_requirement(verifier_stdout)
+        if package is not None:
+            return f"reward 0 after the test requirement {package!r} failed to install"
     return None
 
 

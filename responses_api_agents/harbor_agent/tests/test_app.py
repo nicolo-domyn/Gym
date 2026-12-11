@@ -731,7 +731,18 @@ class TestInfraFailureReason:
     """[CUSTOM-HARBOR-MASK-INFRA] Which trials are masked from training."""
 
     OUTPUT = [{"type": "message"}]
-    GRADED = {"verifier_result": {"rewards": {"reward": 0.0}}, "exception_info": None}
+    AGENT_RAN = {"agent_execution": {"started_at": "2026-12-10T00:00:00Z"}}
+    GRADED = {**AGENT_RAN, "verifier_result": {"rewards": {"reward": 0.0}}, "exception_info": None}
+    INSTALL_FAILED = (
+        "Installing pytest...\n"
+        "Installing test dependencies from /tests/test_requirements.txt...\n"
+        "  Installing: numpy==1.21.0\n"
+        "ERROR: Could not find a version that satisfies the requirement numpy==1.21.0\n"
+        "Warning: Failed to install numpy==1.21.0\n"
+        "Test dependencies installed.\n"
+        "Running pytest...\n"
+        "Some tests failed."
+    )
 
     def test_graded_trial_is_kept(self) -> None:
         assert _infra_failure_reason(self.GRADED, self.OUTPUT, 0.0, "Running pytest...") is None
@@ -742,43 +753,53 @@ class TestInfraFailureReason:
     def test_no_model_output_is_masked(self) -> None:
         assert _infra_failure_reason(self.GRADED, [], 0.0) is not None
 
-    def test_environment_exception_is_masked(self) -> None:
-        trial = {"verifier_result": None, "exception_info": {"exception_type": "EnvironmentStartTimeoutError"}}
-        assert "EnvironmentStartTimeoutError" in _infra_failure_reason(trial, self.OUTPUT, 0.0)
+    @pytest.mark.parametrize(
+        "exception_type", ["EnvironmentBuildTimeoutError", "EnvironmentStartTimeoutError", "AgentSetupTimeoutError"]
+    )
+    def test_failure_before_the_agent_started_is_masked(self, exception_type: str) -> None:
+        trial = {
+            "agent_execution": None,
+            "verifier_result": None,
+            "exception_info": {"exception_type": exception_type},
+        }
+        assert exception_type in _infra_failure_reason(trial, self.OUTPUT, 0.0)
 
     def test_agent_timeout_with_verifier_result_is_kept(self) -> None:
         trial = {**self.GRADED, "exception_info": {"exception_type": "AgentTimeoutError"}}
         assert _infra_failure_reason(trial, self.OUTPUT, 0.0) is None
 
-    def test_missing_verifier_result_is_masked_unless_disabled(self) -> None:
-        trial = {"verifier_result": None, "exception_info": None}
-        assert _infra_failure_reason(trial, self.OUTPUT, 0.0) is not None
-        disabled = {**trial, "config": {"verifier": {"disable": True}}}
-        assert _infra_failure_reason(disabled, self.OUTPUT, 0.0) is None
-
-    def test_failed_test_requirement_masks_only_a_zero_reward(self) -> None:
-        stdout = "  Installing: numpy==1.21.0\nWarning: Failed to install numpy==1.21.0\nSome tests failed."
-        assert _infra_failure_reason(self.GRADED, self.OUTPUT, 0.0, stdout) is not None
-        assert _infra_failure_reason(self.GRADED, self.OUTPUT, 1.0, stdout) is None
-
     @pytest.mark.parametrize(
         "exception_type",
         [
-            # Exec server answered 500: raise_for_status() aborts the trial before verification.
-            "HTTPStatusError",
-            # Container disk full while the agent or verifier ran.
-            "OSError",
-            # Harbor already retried once.
+            # The agent can cause each of these: a `pip install --user` that shadows a test
+            # dependency, deleted files the tests need, code that hangs the tests.
+            "RewardFileNotFoundError",
+            "RewardFileEmptyError",
+            "VerifierOutputParseError",
             "VerifierTimeoutError",
+            "AddTestsDirError",
+            "HTTPStatusError",
+            None,
         ],
     )
-    def test_trial_exception_without_grade_is_masked(self, exception_type: str) -> None:
-        # Harbor's Trial.run() skips or aborts verification on any exception but
-        # AgentTimeoutError, so these trials have no verifier_result.
-        trial = {"verifier_result": None, "exception_info": {"exception_type": exception_type}}
-        assert _infra_failure_reason(trial, self.OUTPUT, 0.0) is not None
+    def test_failure_after_the_agent_ran_is_kept(self, exception_type) -> None:
+        trial = {**self.AGENT_RAN, "verifier_result": None, "exception_info": {"exception_type": exception_type}}
+        assert _infra_failure_reason(trial, self.OUTPUT, 0.0) is None
 
-    def test_disk_full_in_verifier_output_masks_a_zero_reward(self) -> None:
-        stdout = "OSError: [Errno 28] No space left on device\nSome tests failed."
-        assert _infra_failure_reason(self.GRADED, self.OUTPUT, 0.0, stdout) is not None
-        assert _infra_failure_reason(self.GRADED, self.OUTPUT, 1.0, stdout) is None
+    def test_failed_test_requirement_masks_only_a_zero_reward(self) -> None:
+        assert "numpy==1.21.0" in _infra_failure_reason(self.GRADED, self.OUTPUT, 0.0, self.INSTALL_FAILED)
+        assert _infra_failure_reason(self.GRADED, self.OUTPUT, 1.0, self.INSTALL_FAILED) is None
+
+    @pytest.mark.parametrize(
+        "stdout",
+        [
+            # Printed by the agent's code while the tests run.
+            "  Installing: numpy\nRunning pytest...\n  Installing: x\nWarning: Failed to install x\n",
+            # Not the package the runner was installing.
+            "  Installing: numpy==1.21.0\nWarning: Failed to install scipy\nRunning pytest...\n",
+            # Disk full is no longer a marker.
+            "Running pytest...\nOSError: [Errno 28] No space left on device\n",
+        ],
+    )
+    def test_only_the_runners_own_install_failure_masks(self, stdout: str) -> None:
+        assert _infra_failure_reason(self.GRADED, self.OUTPUT, 0.0, stdout) is None

@@ -415,8 +415,10 @@ class TestComputeMaskSample:
     def test_resolved_via_max_iteration_is_masked(self) -> None:
         assert self._clean(resolved_now=True, agent_error_kind="max_iteration") is True
 
-    def test_resolved_via_context_window_is_masked(self) -> None:
-        assert self._clean(resolved_now=True, agent_error_kind="context_window") is True
+    def test_resolved_via_context_window_keeps_its_reward(self) -> None:
+        # [CUSTOM-SWE-CONTEXT-KEEP-REWARD] As harbor_agent: a resolved episode that filled the
+        # context trains as 1.
+        assert self._clean(resolved_now=True, agent_error_kind="context_window") is False
 
     def test_unresolved_with_max_iteration_not_masked(self) -> None:
         # Condition 1 requires BOTH resolved_now and the error kind -- an unresolved

@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from responses_api_agents.harbor_agent.custom_agents.llms.nemo_gym_llm import NemoGymLLM
-from responses_api_agents.harbor_agent.custom_agents.terminus_2_nemo_gym import Terminus2NemoGym, redact_identity
+from responses_api_agents.harbor_agent.custom_agents.terminus_2_nemo_gym import Terminus2NemoGym
 
 
 def test_attach_routed_experts_matches_by_rollout_details_not_call_order():
@@ -64,23 +64,3 @@ def test_attach_routed_experts_skips_steps_without_rollout_details():
 
     assert metrics.extra == {}
     agent._dump_trajectory.assert_not_called()
-
-
-def test_redact_identity_prompt_line():
-    screen = "Current Terminal Screen:\njdoe@lrdn0001:/app$ ls -l\n-rw-r--r-- 1 jdoe grp 5 a.txt\njdoe@lrdn0001:/app$ "
-    assert redact_identity(screen, "jdoe", "lrdn0001.cluster.local") == (
-        "Current Terminal Screen:\nagent@sandbox:/app$ ls -l\n-rw-r--r-- 1 agent grp 5 a.txt\nagent@sandbox:/app$ "
-    )
-
-
-def test_redact_identity_full_hostname_and_home_path():
-    text = "[jdoe@lrdn0001 ~]$ pwd\n/home/jdoe\n$ hostname\nlrdn0001.cluster.local"
-    assert redact_identity(text, "jdoe", "lrdn0001.cluster.local") == (
-        "[agent@sandbox ~]$ pwd\n/home/agent\n$ hostname\nsandbox"
-    )
-
-
-def test_redact_identity_leaves_longer_words_and_root_alone():
-    text = "root@lrdn0001:/app# echo jdoex xjdoe lrdn00012"
-    assert redact_identity(text, "root", "lrdn0001") == "root@sandbox:/app# echo jdoex xjdoe lrdn00012"
-    assert redact_identity("jdoex", "jdoe", None) == "jdoex"

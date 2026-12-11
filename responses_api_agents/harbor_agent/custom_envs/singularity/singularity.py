@@ -209,8 +209,6 @@ _PROXY_ENV_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https
 _ISOLATED_NO_PROXY = "localhost,127.0.0.1,::1"
 # sun_path holds 107 bytes plus the terminator; keep a margin.
 _MAX_UNIX_SOCKET_PATH = 100
-# [CUSTOM-HARBOR-WORKDIR-ON-SCRATCH] Where _seed_workdir binds the scratch workdir to fill it.
-_WORKDIR_SEED_MOUNT = "/.hbseed"
 
 
 def _host_proxy(environ: Mapping[str, str]) -> urllib.parse.SplitResult | None:
@@ -420,9 +418,7 @@ class SingularityEnvironment(BaseEnvironment):
             --writable-tmpfs overlay, which is capped at 64 MiB ("sessiondir max size") and
             was filled by the verifier's `pip install` of test dependencies (ENOSPC). The
             directory is new for every container and removed in stop(), so nothing is
-            shared between trials, and the host $HOME is never touched. The workdir (/app)
-            lives there too, seeded with the image's own workdir content
-            (CUSTOM-HARBOR-WORKDIR-ON-SCRATCH, see _seed_workdir).
+            shared between trials, and the host $HOME is never touched.
         singularity_network_isolation: [CUSTOM] Run every container in its own network
             namespace with only loopback (default True; see _start_isolated_server). The
             ports a task opens no longer collide between trials, the exec server is not
@@ -480,8 +476,6 @@ class SingularityEnvironment(BaseEnvironment):
         self._server_port: int | None = None
         self._staging_dir: Path | None = None
         self._scratch_dir: Path | None = None
-        # [CUSTOM-HARBOR-WORKDIR-ON-SCRATCH] Host directory bound over the workdir, if any.
-        self._scratch_workdir: Path | None = None
         self._sif_path: Path | None = None
         self._stream_task: asyncio.Task | None = None
         self._memory_watchdog_task: asyncio.Task | None = None
@@ -690,7 +684,7 @@ class SingularityEnvironment(BaseEnvironment):
             "\n"
             "# [CUSTOM] Deliver the task's environment files into the workdir, as the Dockerfile's\n"
             "# `COPY files/ /app/` would: the shared category images do not bake them in.\n"
-            "# The copy lives in the per-container scratch workdir, so the model works on its own\n"
+            "# The copy lives in the container's writable tmpfs, so the model works on its own\n"
             "# copy and never edits the task store bind-mounted at $HARBOR_STAGING.\n"
             "# Entry by entry: `cp -a src/. dst/` would also try to set the workdir's own\n"
             "# timestamps, which fails on a root-owned image dir.\n"
@@ -758,9 +752,6 @@ class SingularityEnvironment(BaseEnvironment):
         last_error = None
 
         for port_attempt in range(max_port_retries):
-            exec_args = self._singularity_exec_args()
-            await self._seed_workdir()
-
             # Reserve a port - keeps socket bound to minimize race window
             reserved_socket, port = self._reserve_port()
             self._server_port = port
@@ -768,7 +759,7 @@ class SingularityEnvironment(BaseEnvironment):
             cmd = [
                 "singularity",
                 "exec",
-                *exec_args,
+                *self._singularity_exec_args(),
                 str(self._sif_path),
                 *self._bootstrap_cmd(["--port", str(self._server_port)]),
             ]
@@ -904,9 +895,6 @@ class SingularityEnvironment(BaseEnvironment):
         elif self.task_env_config.allow_internet:
             self.logger.warning("No proxy in SINGULARITYENV_HTTP(S)_PROXY: the container has no internet access")
 
-        exec_args = self._singularity_exec_args()
-        await self._seed_workdir()
-
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             listener.bind(str(exec_socket))
@@ -916,7 +904,7 @@ class SingularityEnvironment(BaseEnvironment):
             cmd = [
                 "singularity",
                 "exec",
-                *exec_args,
+                *self._singularity_exec_args(),
                 "--net",
                 "--network",
                 "none",
@@ -989,6 +977,18 @@ class SingularityEnvironment(BaseEnvironment):
         ]
         if env_files_dir.exists():
             bind_mounts.extend(["-B", f"{env_files_dir}:/staging/env_files:ro"])
+        # --no-mount: default home,tmp,bind-paths so host $HOME is not mounted
+        # (avoid altering host .bashrc/.bash_profile). Override via
+        # harbor_environment_kwargs singularity_no_mount (use "" to allow all mounts).
+        no_mount_args: list[str] = []
+        singularity_no_mount = self._singularity_no_mount
+        if singularity_no_mount is None:
+            singularity_no_mount = "home,tmp,bind-paths"
+        if singularity_no_mount:
+            for part in singularity_no_mount.split(","):
+                part = part.strip()
+                if part:
+                    no_mount_args.extend(["--no-mount", part])
         # [CUSTOM] Fresh host-side scratch for /tmp and $HOME (see singularity_scratch_dir in
         # the class docstring). Recreated on every attempt so a retry never sees what a
         # failed attempt wrote. Inside the container $HOME is the user's passwd home
@@ -998,19 +998,8 @@ class SingularityEnvironment(BaseEnvironment):
         self._scratch_dir = Path(tempfile.mkdtemp(prefix="singularity_scratch_", dir=self._scratch_base))
         container_home = "/root" if self._fakeroot else pwd.getpwuid(os.getuid()).pw_dir
         scratch_args = ["-W", str(self._scratch_dir), "--scratch", "/tmp", "--scratch", container_home]
-        # [CUSTOM-HARBOR-WORKDIR-ON-SCRATCH 2026-12-10] The workdir too: in the 64 MiB
-        # --writable-tmpfs overlay, tasks that need a large file in /app (e.g. a 100 MB log the
-        # task asks to regenerate) and setup.sh's pip installs into $WORKDIR/.local died with
-        # "No space left on device" (12 all-zero groups in edge-agenticv3-32node-1e-6). A host
-        # directory is bound over it instead, filled with the image's own workdir content by
-        # _seed_workdir before the container starts.
-        self._scratch_workdir = None
-        if self._workdir_can_be_on_scratch(container_home):
-            self._scratch_workdir = self._scratch_dir / "workdir"
-            self._scratch_workdir.mkdir()
-            scratch_args += ["-B", f"{self._scratch_workdir}:{self._workdir}"]
         return [
-            *self._no_mount_args(),
+            *no_mount_args,
             "--pwd",
             self._workdir,
             "--writable-tmpfs",
@@ -1020,76 +1009,6 @@ class SingularityEnvironment(BaseEnvironment):
             *scratch_args,
             *bind_mounts,
         ]
-
-    def _no_mount_args(self) -> list[str]:
-        """The --no-mount options of `singularity exec`.
-
-        Default home,tmp,bind-paths so host $HOME is not mounted (avoid altering host
-        .bashrc/.bash_profile). Override via harbor_environment_kwargs singularity_no_mount
-        (use "" to allow all mounts).
-        """
-        singularity_no_mount = self._singularity_no_mount
-        if singularity_no_mount is None:
-            singularity_no_mount = "home,tmp,bind-paths"
-        no_mount_args: list[str] = []
-        for part in singularity_no_mount.split(","):
-            part = part.strip()
-            if part:
-                no_mount_args.extend(["--no-mount", part])
-        return no_mount_args
-
-    def _workdir_can_be_on_scratch(self, container_home: str) -> bool:
-        """[CUSTOM-HARBOR-WORKDIR-ON-SCRATCH] Whether a host directory can be bound over the workdir.
-
-        Not for /, nor for a workdir that is (or is under) /tmp or $HOME, which are scratch
-        directories already.
-        """
-        workdir = os.path.normpath(self._workdir)
-        if workdir == "/":
-            return False
-        for scratch_path in ("/tmp", os.path.normpath(container_home)):
-            if workdir == scratch_path or workdir.startswith(scratch_path.rstrip("/") + "/"):
-                return False
-        return True
-
-    async def _seed_workdir(self) -> None:
-        """[CUSTOM-HARBOR-WORKDIR-ON-SCRATCH] Copy the image's workdir into the directory bound over it.
-
-        Runs a short container of the same image with the scratch workdir bound at
-        _WORKDIR_SEED_MOUNT, so whatever the image ships in its workdir is still there once a
-        host directory hides it. An image without that directory leaves it empty
-        (bootstrap.sh used to mkdir it). Files the user cannot read are skipped, as the agent
-        could not read them either; a failed copy is logged and the trial goes on.
-        """
-        if self._scratch_workdir is None:
-            return
-        cmd = [
-            "singularity",
-            "exec",
-            *self._no_mount_args(),
-            "--containall",
-            "-B",
-            f"{self._scratch_workdir}:{_WORKDIR_SEED_MOUNT}",
-            str(self._sif_path),
-            "sh",
-            "-c",
-            'if [ -d "$1" ]; then cp -a "$1"/. "$2"/; fi',
-            "sh",
-            self._workdir,
-            _WORKDIR_SEED_MOUNT,
-        ]
-        process = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            start_new_session=True,
-        )
-        output, _ = await process.communicate()
-        if process.returncode != 0:
-            self.logger.warning(
-                f"Copying the image's {self._workdir} into the scratch workdir exited with "
-                f"{process.returncode}: {output.decode(errors='replace')[-2000:]}"
-            )
 
     def _bootstrap_cmd(self, server_args: list[str]) -> list[str]:
         """Build the container command: bootstrap.sh, then the server.
@@ -1119,7 +1038,6 @@ class SingularityEnvironment(BaseEnvironment):
         if self._scratch_dir is not None:
             shutil.rmtree(self._scratch_dir, ignore_errors=True)
             self._scratch_dir = None
-            self._scratch_workdir = None
 
     async def _stream_server_output(self) -> None:
         """Stream server stdout/stderr to logger in real-time."""

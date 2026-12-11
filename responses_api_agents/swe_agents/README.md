@@ -330,7 +330,7 @@ Each `responses` call returns a `NeMoGymResponse` whose `output` is a Responses-
 
 `SWEBenchWrapperInstanceConfig.mask_sample` is set to `True` (so downstream RL drops the gradient for this rollout) when:
 
-1. The patch resolved the tests **but** the agent terminated in a `max_iteration` or `context_window` error — the reward is accidental.
+1. The patch resolved the tests **but** the agent terminated in a `max_iteration` error — the reward is accidental. A resolved episode that filled the context window (`context_window`) keeps its reward, as in `harbor_agent`.
 2. The eval container hit `swebench_tests_timeout` — reward is unreliable.
 3. The agent hit `swebench_agent_timeout` (wall-clock) regardless of `resolved`.
 
