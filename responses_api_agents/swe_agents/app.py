@@ -158,6 +158,16 @@ class SWEBenchWrapperConfig(BaseResponsesAPIAgentConfig):
 
     swebench_agent_timeout: int = Field(default=45 * 60, description="Timeout for running the agent (seconds)")
 
+    # [CUSTOM-SWE-AGENT-DEADLINE 2026-12-11] see setup_scripts/patch_openhands_agent_deadline.py.
+    swebench_agent_deadline_grace_seconds: int = Field(
+        default=300,
+        description=(
+            "How long before swebench_agent_timeout OpenHands stops the agent itself, so that it "
+            "still extracts the git patch and the episode is graded instead of killed. Must cover "
+            "complete_runtime()'s patch extraction. 0 or less disables the soft deadline."
+        ),
+    )
+
     apptainer_memory_limit_mb: int = Field(
         default=32 * 1024, description="Memory limit for the apptainer container (MB)"
     )
@@ -323,7 +333,7 @@ class SWEBenchMetrics(BaseModel):
 
     # Failure-mode signals used to decide mask_sample downstream.
     # agent_error_kind is one of: "max_iteration", "context_window",
-    # "stuck_in_loop", "other", or None if the agent finished cleanly.
+    # "stuck_in_loop", "wall_clock_timeout", "other", or None if the agent finished cleanly.
     agent_error_kind: Optional[str] = None
     agent_timed_out: Optional[bool] = None
     eval_timed_out: Optional[bool] = None
@@ -1470,18 +1480,23 @@ class OpenHandsHarnessProcessor(BaseDatasetHarnessProcessor):
                     print(f"OpenHands already set up at {setup_dir}", flush=True)
                     # [CUSTOM-SWESMITH-HIDE-HISTORY 2026-12-10] openhands.sh (and so every
                     # patch_openhands_*.py) only runs on a fresh setup, so an existing setup
-                    # would keep leaking SWE-smith answers through git history. This patch
-                    # only edits evaluation/ (read from Lustre, not from an image) and is
-                    # idempotent, so apply it here too.
-                    self._run_setup_command(
-                        shlex.join(
-                            [
-                                sys.executable,
-                                str(self.parent_dir / "setup_scripts" / "patch_openhands_swesmith_hide_history.py"),
-                                str(openhands_dir),
-                            ]
+                    # would keep leaking SWE-smith answers through git history. These patches
+                    # only edit evaluation/ (read from Lustre, not from an image) and are
+                    # idempotent, so apply them here too.
+                    # [CUSTOM-SWE-AGENT-DEADLINE 2026-12-11] Same for the agent deadline.
+                    for patch_script in (
+                        "patch_openhands_swesmith_hide_history.py",
+                        "patch_openhands_agent_deadline.py",
+                    ):
+                        self._run_setup_command(
+                            shlex.join(
+                                [
+                                    sys.executable,
+                                    str(self.parent_dir / "setup_scripts" / patch_script),
+                                    str(openhands_dir),
+                                ]
+                            )
                         )
-                    )
                     self._require_openhands_images_ready(setup_dir)
                     return setup_dir
 
@@ -1615,7 +1630,17 @@ AGENT_FRAMEWORK_COMMIT={self.config.agent_framework_commit} \\
 
         workspace_check_cmd = ""
 
+        # [CUSTOM-SWE-AGENT-DEADLINE 2026-12-11] The absolute time at which OpenHands stops the
+        # agent and extracts its patch (patch_openhands_agent_deadline.py), grace seconds before
+        # the hard `timeout` below kills the whole run. The script starts with that timeout.
+        deadline_after = self.config.swebench_agent_timeout - self.config.swebench_agent_deadline_grace_seconds
+        if self.config.swebench_agent_deadline_grace_seconds > 0 and deadline_after > 0:
+            agent_deadline_cmd = f"export NEMO_GYM_AGENT_DEADLINE=$(( $(date +%s) + {deadline_after} )) && "
+        else:
+            agent_deadline_cmd = ""
+
         agent_main_cmd = (
+            f"{agent_deadline_cmd}"
             f"{workspace_check_cmd}"
             # Add miniforge bin to PATH (for tmux, node, poetry, etc.)
             "mkdir -p /tmp/ && "
@@ -1727,6 +1752,10 @@ def _classify_agent_error(err: Optional[str]) -> Optional[str]:
     if not err:
         return None
     s = str(err)
+    # [CUSTOM-SWE-AGENT-DEADLINE 2026-12-11] AGENT_DEADLINE_ERROR of
+    # patch_openhands_agent_deadline.py: the agent was stopped at its wall-clock deadline.
+    if "NemoGymAgentDeadline" in s:
+        return "wall_clock_timeout"
     if "maximum iteration" in s:
         return "max_iteration"
     if "ContextWindow" in s or "context window" in s.lower():
@@ -1886,7 +1915,13 @@ def _compute_mask_sample(
        window filled up: harbor_agent keeps the verifier's reward in that case
        (CUSTOM-CONTEXT-FULL), so a resolved episode trains as 1 in both agents.
     2) Final eval step timed out -- reward is unreliable.
-    3) Agent itself timed out (wall-clock) -- mask regardless of resolved.
+    [CUSTOM-SWE-AGENT-DEADLINE 2026-12-11] A wall-clock agent timeout no longer masks (it used
+    to, whatever the outcome). OpenHands now stops the agent at a soft deadline and the patch
+    it left is graded (agent_error_kind="wall_clock_timeout"), as harbor grades what the agent
+    left after AgentTimeoutError. If the hard timeout still kills the run, the episode has no
+    patch and trains as 0 (agent_timed_out=True), unless no trajectory was recovered at all
+    (4). Masking either case would let an episode heading for 0 leave the loss by running out
+    the clock. agent_timed_out is still taken, and recorded in the metrics, but ignored here.
     4) [CUSTOM-SWE-LOST-TRAJECTORY-MASK 2026-11-27] No trajectory was recovered at all
        (chat_completions_trajectory empty -- see get_openhands_trajectory_from_completions's
        own fail-open "no completions file" paths, e.g. the agent subprocess crashed before
@@ -1919,7 +1954,6 @@ def _compute_mask_sample(
     return (
         (resolved_now and agent_error_kind == "max_iteration")
         or eval_timed_out
-        or agent_timed_out
         or lost_trajectory
         or bool(rebuild_infra_suspected)
         or skip_reason == "completions_exist_no_result"

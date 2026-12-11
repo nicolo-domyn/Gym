@@ -432,8 +432,15 @@ class TestComputeMaskSample:
     def test_eval_timed_out_is_masked(self) -> None:
         assert self._clean(eval_timed_out=True) is True
 
-    def test_agent_timed_out_is_masked(self) -> None:
-        assert self._clean(agent_timed_out=True) is True
+    def test_agent_timed_out_is_not_masked(self) -> None:
+        # [CUSTOM-SWE-AGENT-DEADLINE] A hard kill after the agent ran trains as 0, as harbor
+        # trains its post-agent failures: masking it would reward running out the clock.
+        assert self._clean(agent_timed_out=True) is False
+        assert self._clean(agent_timed_out=True, lost_trajectory=True) is True
+
+    def test_wall_clock_timeout_is_graded(self) -> None:
+        assert self._clean(resolved_now=True, agent_error_kind="wall_clock_timeout") is False
+        assert self._clean(resolved_now=False, agent_error_kind="wall_clock_timeout") is False
 
     def test_lost_trajectory_is_masked(self) -> None:
         # The exact bug this item fixes: an agent subprocess crash that produces zero
@@ -1094,6 +1101,23 @@ class TestOpenHandsHarnessProcessor:
             assert result.mode == "agent"
             assert "timeout" in result.command
             assert "run_infer.sh" in self._read_agent_script(config)
+
+    def test_agent_deadline_is_exported_grace_seconds_before_the_timeout(self) -> None:
+        # [CUSTOM-SWE-AGENT-DEADLINE]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config = _make_instance_config(
+                tmpdir, swebench_agent_timeout=2200, swebench_agent_deadline_grace_seconds=300
+            )
+            config.persistent_dir.mkdir(parents=True, exist_ok=True)
+            OpenHandsHarnessProcessor(config=config).get_run_command()
+            assert "export NEMO_GYM_AGENT_DEADLINE=$(( $(date +%s) + 1900 )) && " in self._read_agent_script(config)
+
+    def test_agent_deadline_disabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config = _make_instance_config(tmpdir, swebench_agent_deadline_grace_seconds=0)
+            config.persistent_dir.mkdir(parents=True, exist_ok=True)
+            OpenHandsHarnessProcessor(config=config).get_run_command()
+            assert "NEMO_GYM_AGENT_DEADLINE" not in self._read_agent_script(config)
 
     def _read_agent_script(self, config) -> str:
         # The script is written at persistent_dir / agent_script_{agent_run_id}.sh

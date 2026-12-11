@@ -312,7 +312,7 @@ Each `responses` call returns a `NeMoGymResponse` whose `output` is a Responses-
   "resolved": true,
   "patch_exists": true,
   "model_patch": "diff --git ...",
-  "agent_error_kind": null, // "max_iteration" | "context_window" | "stuck_in_loop" | "other" | null
+  "agent_error_kind": null, // "max_iteration" | "context_window" | "stuck_in_loop" | "wall_clock_timeout" | "other" | null
   "agent_timed_out": false,
   "eval_timed_out": false,
   "ray_queue_time": 0.12,
@@ -332,12 +332,14 @@ Each `responses` call returns a `NeMoGymResponse` whose `output` is a Responses-
 
 1. The patch resolved the tests **but** the agent terminated in a `max_iteration` error — the reward is accidental. A resolved episode that filled the context window (`context_window`) keeps its reward, as in `harbor_agent`.
 2. The eval container hit `swebench_tests_timeout` — reward is unreliable.
-3. The agent hit `swebench_agent_timeout` (wall-clock) regardless of `resolved`.
+
+The agent's wall-clock limit does not mask. OpenHands stops the agent `swebench_agent_deadline_grace_seconds` (default 300) before `swebench_agent_timeout`, extracts its patch and the episode is graded (`agent_error_kind: "wall_clock_timeout"`), as `harbor_agent` grades what the agent left after its timeout. If the hard timeout still kills the run, the episode trains as 0 (`agent_timed_out: true`). Masking either case would let an episode heading for reward 0 leave the loss by running out the clock.
 
 Agent error strings are bucketed by `_classify_agent_error`:
 
 | Substring (case-insensitive)        | Bucket           |
 |-------------------------------------|------------------|
+| `NemoGymAgentDeadline`              | `wall_clock_timeout` |
 | `maximum iteration`                 | `max_iteration`  |
 | `ContextWindow` / `context window`  | `context_window` |
 | `stuck in a loop`                   | `stuck_in_loop`  |
