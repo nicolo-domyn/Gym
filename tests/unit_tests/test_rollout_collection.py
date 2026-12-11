@@ -41,6 +41,7 @@ from nemo_gym.rollout_collection import (
     loads_jsonl_line,
     timed_out_rollout_result,
 )
+from nemo_gym.server_utils import RUN_DEADLINE_HEADER
 
 
 class TestLoadsJsonlLine:
@@ -162,6 +163,8 @@ class TestRolloutCollection:
         assert result["mask_sample"] is True
         assert result["response"]["output"] == []
         assert mock_server_client.post.await_args.kwargs["retry_on_timeout"] is False
+        # [CUSTOM-RUN-DEADLINE] The agent learns when this client gives up.
+        assert RUN_DEADLINE_HEADER in mock_server_client.post.await_args.kwargs["headers"]
 
     async def test_run_examples_keeps_timeout_retries_by_default(self) -> None:
         row = {AGENT_REF_KEY_NAME: {"name": "my_agent"}, "responses_create_params": {"input": "prompt"}}

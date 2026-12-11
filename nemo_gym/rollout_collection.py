@@ -46,6 +46,7 @@ from nemo_gym.prompt import apply_prompt_to_row, load_prompt_config, validate_pr
 from nemo_gym.server_utils import (
     GlobalAIOHTTPAsyncClientConfig,
     ServerClient,
+    client_deadline_headers,
     get_response_json,
     is_global_aiohttp_client_request_debug_enabled,
     is_global_aiohttp_client_setup,
@@ -715,6 +716,9 @@ Aggregate metrics: {aggregate_metrics_fpath}""")
                         url_path="/run",
                         json=row,
                         retry_on_timeout=not mask_timeouts,
+                        # [CUSTOM-RUN-DEADLINE 2026-12-11] Lets the agent stop the episode and
+                        # answer with a masked result before this request times out.
+                        headers=client_deadline_headers(),
                     )
                 except asyncio.TimeoutError:
                     if not mask_timeouts:

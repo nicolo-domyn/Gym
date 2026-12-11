@@ -332,6 +332,7 @@ Each `responses` call returns a `NeMoGymResponse` whose `output` is a Responses-
 
 1. The patch resolved the tests **but** the agent terminated in a `max_iteration` error — the reward is accidental. A resolved episode that filled the context window (`context_window`) keeps its reward, as in `harbor_agent`.
 2. The eval container hit `swebench_tests_timeout` — reward is unreliable.
+3. The rollout was stopped at the `/run` deadline (`run_deadline_exceeded: true`): `/run` answers `run_deadline_margin_seconds` (default 120) before the client gives up, and the Ray task is stopped, its containers killed, `run_deadline_cleanup_seconds` (default 120) earlier.
 
 The agent's wall-clock limit does not mask. OpenHands stops the agent `swebench_agent_deadline_grace_seconds` (default 300) before `swebench_agent_timeout`, extracts its patch and the episode is graded (`agent_error_kind: "wall_clock_timeout"`), as `harbor_agent` grades what the agent left after its timeout. If the hard timeout still kills the run, the episode trains as 0 (`agent_timed_out: true`). Masking either case would let an episode heading for reward 0 leave the loss by running out the clock.
 

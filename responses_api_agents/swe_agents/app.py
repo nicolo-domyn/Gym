@@ -39,9 +39,10 @@ from xml.sax.saxutils import escape
 
 import ray
 import tomlkit
+from fastapi import Request
 from gprof2dot import main as gprof2dot_main
 from openai.types.responses.function_tool import FunctionTool
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 from pydot import graph_from_dot_file
 
 from nemo_gym import PARENT_DIR
@@ -61,6 +62,12 @@ from nemo_gym.openai_utils import (
     NeMoGymResponseCreateParamsNonStreaming,
 )
 from nemo_gym.profiling import Profiler
+from nemo_gym.server_utils import (
+    RunDeadlineExceeded,
+    is_run_deadline_exceeded,
+    run_deadline,
+    run_with_deadline,
+)
 from nemo_gym.vm_launcher import ensure_vm, run_in_vm
 from responses_api_models.vllm_model.app import VLLMConverter, split_responses_input_output_items
 
@@ -165,6 +172,23 @@ class SWEBenchWrapperConfig(BaseResponsesAPIAgentConfig):
             "How long before swebench_agent_timeout OpenHands stops the agent itself, so that it "
             "still extracts the git patch and the episode is graded instead of killed. Must cover "
             "complete_runtime()'s patch extraction. 0 or less disables the soft deadline."
+        ),
+    )
+
+    # [CUSTOM-RUN-DEADLINE 2026-12-11] see SWEBenchWrapper.run().
+    run_deadline_margin_seconds: Optional[float] = Field(
+        default=120.0,
+        description=(
+            "/run answers this long before the client's deadline (nemo_gym.server_utils."
+            "run_deadline) with a masked result, so the client never times out while the "
+            "rollout keeps its containers and keeps calling the model. None disables it."
+        ),
+    )
+    run_deadline_cleanup_seconds: float = Field(
+        default=120.0,
+        description=(
+            "The Ray task running the rollout is told to stop this long before /run's own "
+            "deadline, so that it can kill its containers and return first."
         ),
     )
 
@@ -358,6 +382,8 @@ class SWEBenchMetrics(BaseModel):
     # ever read it. Moved here so it round-trips through metrics_fpath (update_metrics /
     # model_validate_json) into the real response -- see run()'s **metrics.model_dump().
     mask_sample: Optional[bool] = None
+    # [CUSTOM-RUN-DEADLINE 2026-12-11] The rollout was stopped at the /run deadline and masked.
+    run_deadline_exceeded: Optional[bool] = None
 
     # Profiling time metrics to report
     ray_queue_time: Optional[float] = None
@@ -373,7 +399,9 @@ class SWEBenchMetrics(BaseModel):
 
 
 class SWEBenchVerifyResponse(SWEBenchMetrics, BaseVerifyResponse):
-    instance_config: SWEBenchWrapperInstanceConfig
+    # [CUSTOM-RUN-DEADLINE] None for a rollout stopped at the /run deadline before its
+    # parameters were built.
+    instance_config: Optional[SWEBenchWrapperInstanceConfig] = None
 
 
 ########################################
@@ -1818,16 +1846,31 @@ def _container_proxy_env() -> dict[str, str]:
     },
     num_cpus=0.1,
 )
-def runner_ray_remote(params_dict: dict[str, Any]) -> Optional[Path]:
+def runner_ray_remote(params_dict: dict[str, Any], deadline: Optional[float] = None) -> Optional[Path]:
     # For some reason Ray may not pick up the proper model fields if we don't rebuild the model here. Very strange.
     SWEBenchWrapperInstanceConfig.model_rebuild(force=True)
     RunOpenHandsAgent.model_rebuild(force=True)
 
     params = SWEBenchWrapperInstanceConfig.model_validate(params_dict)
     run_oh = RunOpenHandsAgent(config=params)
-    report_file = asyncio.run(run_oh.process_single_datapoint())
+    report_file = asyncio.run(_process_with_deadline(run_oh, deadline))
 
     return report_file
+
+
+async def _process_with_deadline(run_oh: "RunOpenHandsAgent", deadline: Optional[float]) -> Optional[Path]:
+    """[CUSTOM-RUN-DEADLINE 2026-12-11] process_single_datapoint(), stopped at `deadline` (epoch s).
+
+    At the deadline the rollout is cancelled, its containers are killed, and
+    RunDeadlineExceeded is raised.
+    """
+    if deadline is None:
+        return await run_oh.process_single_datapoint()
+    try:
+        return await run_with_deadline(run_oh.process_single_datapoint(), deadline)
+    except RunDeadlineExceeded:
+        await run_oh.kill_active_commands()
+        raise
 
 
 def read_metrics_dict(metrics_fpath: Path) -> Dict[str, Any]:
@@ -1982,6 +2025,18 @@ class ActiveContainerCommand(BaseModel):
 
 class RunOpenHandsAgent(BaseModel):
     config: SWEBenchWrapperInstanceConfig
+    # [CUSTOM-RUN-DEADLINE] Every container command started, for kill_active_commands().
+    _active_commands: List[ActiveContainerCommand] = PrivateAttr(default_factory=list)
+
+    async def kill_active_commands(self) -> None:
+        """[CUSTOM-RUN-DEADLINE 2026-12-11] Kill the container commands still running.
+
+        process_single_datapoint() only kills a command on its own timeouts and errors; once it
+        is cancelled at the /run deadline, nothing else would stop the agent and eval containers.
+        """
+        for active_command in self._active_commands:
+            if active_command.process.returncode is None:
+                await self._kill_active_command(active_command)
 
     def _openhands_dir_copy_from_host(self, output_file_path: Optional[str]) -> Optional[str]:
         data_point = self.config.problem_info
@@ -2093,7 +2148,9 @@ class RunOpenHandsAgent(BaseModel):
         else:
             process = await asyncio.create_subprocess_shell(apptainer_cmd, stdout=log_file, stderr=log_file)
 
-        return ActiveContainerCommand(process=process, log_file=log_file, log_file_path=log_file_path)
+        active_command = ActiveContainerCommand(process=process, log_file=log_file, log_file_path=log_file_path)
+        self._active_commands.append(active_command)
+        return active_command
 
     async def _finish_container_command(
         self, active_command: ActiveContainerCommand, command: ExecuteContainerCommandArgs
@@ -3348,13 +3405,18 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
         return params, dataset_processor
 
     async def responses(self, body: NeMoGymResponseCreateParamsNonStreaming = Body()) -> NeMoGymResponse:
+        return await self._responses(body)
+
+    async def _responses(
+        self, body: NeMoGymResponseCreateParamsNonStreaming, worker_deadline: Optional[float] = None
+    ) -> NeMoGymResponse:
         params, dataset_processor = await self._setup_params(body)
 
         with (params.persistent_dir / "params.json").open("w") as f:
             f.write(params.model_dump_json(indent=4))
 
         try:
-            return await self._inner_responses(params, dataset_processor)
+            return await self._inner_responses(params, dataset_processor, worker_deadline)
         except Exception as e:
             # [CUSTOM-SWE-TRACEBACK-DIR-RACE 2026-12-01] persistent_dir can be gone or not-yet-
             # visible by the time an exception from _inner_responses's Ray remote task comes
@@ -3371,12 +3433,25 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
             raise e
 
     async def _inner_responses(
-        self, params: SWEBenchWrapperInstanceConfig, dataset_processor: BaseDatasetHarnessProcessor
+        self,
+        params: SWEBenchWrapperInstanceConfig,
+        dataset_processor: BaseDatasetHarnessProcessor,
+        worker_deadline: Optional[float] = None,
     ) -> NeMoGymResponse:
+        # [CUSTOM-RUN-DEADLINE] No rollout at all once the deadline passed in the queue.
+        if worker_deadline is not None and time.time() >= worker_deadline:
+            raise RunDeadlineExceeded("the /run deadline passed while waiting for a rollout slot")
         # options() replaces the decorator's runtime_env: keep py_executable
-        maybe_report_file = await runner_ray_remote.options(
+        future = runner_ray_remote.options(
             runtime_env={"py_executable": sys.executable, "env_vars": _container_proxy_env()},
-        ).remote(params.model_dump())
+        ).remote(params.model_dump(), worker_deadline)
+        try:
+            maybe_report_file = await future
+        except asyncio.CancelledError:
+            # [CUSTOM-RUN-DEADLINE] /run gave up (see run()): the Ray task did not stop in time.
+            # Cancelling the await alone would leave it running.
+            ray.cancel(future)
+            raise
         metrics_to_update = dict()
 
         if maybe_report_file:
@@ -3453,12 +3528,61 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
             },
         )
 
-    async def run(self, body: BaseRunRequest) -> SWEBenchVerifyResponse:
+    async def run(self, body: BaseRunRequest, request: Request = None) -> SWEBenchVerifyResponse:
+        """Run one SWE rollout.
+
+        [CUSTOM-RUN-DEADLINE 2026-12-11] The client (rollout_collection) gives up after
+        CLIENT_TIMEOUT_SECONDS without telling the server, which used to keep running the
+        rollout until its own timeouts: holding the containers and calling the model, with
+        nothing bounding the semaphore wait or the setup. The deadline starts now, before the
+        semaphore: the Ray task is stopped run_deadline_cleanup_seconds before it (killing its
+        containers), and if /run is still waiting at the deadline the task is cancelled. Either
+        way the rollout comes back masked.
+        """
+        if self.config.run_deadline_margin_seconds is None:
+            return await self._run(body, worker_deadline=None)
+        deadline = run_deadline(
+            request.headers if request is not None else None, self.config.run_deadline_margin_seconds
+        )
+        try:
+            return await run_with_deadline(
+                self._run(body, worker_deadline=deadline - self.config.run_deadline_cleanup_seconds), deadline
+            )
+        except RunDeadlineExceeded as e:
+            return self._deadline_response(body, f"{e} before the rollout stopped")
+        except Exception as e:
+            if is_run_deadline_exceeded(e):
+                return self._deadline_response(body, str(e))
+            raise
+
+    def _deadline_response(self, body: BaseRunRequest, reason: str) -> SWEBenchVerifyResponse:
+        """[CUSTOM-RUN-DEADLINE] A result with no output, masked from training."""
+        instance_id = (body.responses_create_params.metadata or {}).get("instance_id")
+        print(f"[swe_agents] Masking {instance_id} from training: stopped at the /run deadline: {reason}", flush=True)
+        response = NeMoGymResponse(
+            id=f"swebench-{instance_id}",
+            created_at=int(time.time()),
+            model=body.responses_create_params.model or get_global_config_dict()["policy_model_name"],
+            object="response",
+            output=[],
+            parallel_tool_calls=True,
+            tool_choice="auto",
+            tools=[],
+        )
+        return SWEBenchVerifyResponse(
+            responses_create_params=body.responses_create_params,
+            response=response,
+            reward=0.0,
+            mask_sample=True,
+            run_deadline_exceeded=True,
+        )
+
+    async def _run(self, body: BaseRunRequest, worker_deadline: Optional[float]) -> SWEBenchVerifyResponse:
         async with self._sem:
             body.responses_create_params.parallel_tool_calls = True
             body.responses_create_params.tool_choice = "auto"
 
-            response = await self.responses(body.responses_create_params)
+            response = await self._responses(body.responses_create_params, worker_deadline)
 
             metadata, response.metadata = response.metadata, None
             responses_create_params = body.responses_create_params.model_dump() | {

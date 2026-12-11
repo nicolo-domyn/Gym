@@ -12,8 +12,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
 import json
 import tempfile
+import time
 from asyncio import Semaphore
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -24,11 +26,13 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from nemo_gym.openai_utils import NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.server_utils import RUN_DEADLINE_HEADER, RunDeadlineExceeded
 from responses_api_agents.harbor_agent.app import (
     HarborAgent,
     HarborAgentConfig,
     HarborRunRequest,
     _infra_failure_reason,
+    _run_harbor_job_sync,
 )
 from responses_api_agents.harbor_agent.utils import HarborAgentUtils
 
@@ -404,6 +408,82 @@ class TestApp:
         assert len(response.response.output) == 0
         assert response.responses_create_params.temperature == 0.3
         assert response.responses_create_params.input == []
+
+    # [CUSTOM-RUN-DEADLINE 2026-12-11]
+    @staticmethod
+    def _request_with_deadline(seconds_from_now: float) -> MagicMock:
+        return MagicMock(headers={RUN_DEADLINE_HEADER: str(time.time() + seconds_from_now)})
+
+    async def test_run_masks_a_trial_stopped_at_the_deadline(self):
+        server = _make_server()
+        with _harbor_run_mocks(side_effect=RunDeadlineExceeded("the /run deadline passed (12:00:00)")):
+            response = await server.run(_make_run_request())
+
+        assert response.mask_sample is True
+        assert response.mask_reason.startswith("stopped at the /run deadline")
+        assert response.run_deadline_exceeded == 1
+
+    async def test_run_passes_the_trial_an_earlier_deadline(self):
+        server = _make_server(run_deadline_margin_seconds=100, run_deadline_cleanup_seconds=50)
+        with (
+            _harbor_run_mocks(trajectory=DEFAULT_TRAJECTORY),
+            patch("responses_api_agents.harbor_agent.app.runner_ray_remote") as mock_ray,
+        ):
+            await server.run(_make_run_request(), request=self._request_with_deadline(1000))
+        params = mock_ray.options.return_value.remote.call_args.args[1]
+        assert params["deadline"] == pytest.approx(time.time() + 1000 - 100 - 50, abs=5)
+
+    async def test_run_returns_masked_and_cancels_a_trial_past_the_deadline(self):
+        server = _make_server(run_deadline_margin_seconds=0, run_deadline_cleanup_seconds=0.05)
+
+        async def never_returns(*args, **kwargs):
+            await asyncio.sleep(10)
+
+        with (
+            _harbor_run_mocks(),
+            patch("asyncio.to_thread", side_effect=never_returns),
+            patch("responses_api_agents.harbor_agent.app.ray") as mock_ray,
+        ):
+            response = await server.run(_make_run_request(), request=self._request_with_deadline(0.2))
+
+        assert response.mask_sample is True
+        assert response.response.output == []
+        assert "before the trial stopped" in response.mask_reason
+        mock_ray.cancel.assert_called_once()
+
+    async def test_run_skips_the_trial_when_the_deadline_passed_in_the_queue(self):
+        server = _make_server()
+        with (
+            _harbor_run_mocks(trajectory=DEFAULT_TRAJECTORY),
+            patch("responses_api_agents.harbor_agent.app.runner_ray_remote") as mock_ray,
+        ):
+            response = await server._run(_make_run_request(), worker_deadline=time.time() - 1)
+        mock_ray.options.assert_not_called()
+        assert response.mask_sample is True
+        assert "trial slot" in response.mask_reason
+
+    async def test_run_without_deadline(self):
+        server = _make_server(run_deadline_margin_seconds=None)
+        with (
+            _harbor_run_mocks(trajectory=DEFAULT_TRAJECTORY),
+            patch("responses_api_agents.harbor_agent.app.runner_ray_remote") as mock_ray,
+        ):
+            await server.run(_make_run_request())
+        assert mock_ray.options.return_value.remote.call_args.args[1]["deadline"] is None
+
+    def test_job_is_cancelled_at_the_worker_deadline(self):
+        cleaned_up = []
+
+        async def slow_job(job_config_dict):
+            try:
+                await asyncio.sleep(10)
+            finally:
+                cleaned_up.append(True)  # Harbor's Trial.run() stops the container here
+
+        with patch("responses_api_agents.harbor_agent.app.run_harbor_job", side_effect=slow_job):
+            with pytest.raises(RunDeadlineExceeded):
+                _run_harbor_job_sync({}, deadline=time.time() + 0.05)
+        assert cleaned_up == [True]
 
     @pytest.mark.parametrize(
         "model_name, expected",

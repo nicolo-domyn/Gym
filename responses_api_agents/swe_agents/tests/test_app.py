@@ -29,7 +29,7 @@ from nemo_gym.openai_utils import (
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
 )
-from nemo_gym.server_utils import ServerClient
+from nemo_gym.server_utils import CLIENT_TIMEOUT_SECONDS, RUN_DEADLINE_HEADER, RunDeadlineExceeded, ServerClient
 from responses_api_agents.swe_agents.app import (
     ActiveContainerCommand,
     AgentPromptOverride,
@@ -50,6 +50,7 @@ from responses_api_agents.swe_agents.app import (
     SWERebenchDatasetProcessor,
     _compute_mask_sample,
     _hit_context_limit,
+    _process_with_deadline,
     runner_ray_remote,
     update_metrics,
 )
@@ -2351,7 +2352,7 @@ class TestSWEBenchWrapperRun:
             },
         )
 
-        with patch.object(SWEBenchWrapper, "responses", new_callable=AsyncMock, return_value=mock_response):
+        with patch.object(SWEBenchWrapper, "_responses", new_callable=AsyncMock, return_value=mock_response):
             from nemo_gym.base_resources_server import BaseRunRequest
 
             body = BaseRunRequest(
@@ -2393,7 +2394,7 @@ class TestSWEBenchWrapperRun:
             },
         )
 
-        with patch.object(SWEBenchWrapper, "responses", new_callable=AsyncMock, return_value=mock_response):
+        with patch.object(SWEBenchWrapper, "_responses", new_callable=AsyncMock, return_value=mock_response):
             from nemo_gym.base_resources_server import BaseRunRequest
 
             body = BaseRunRequest(
@@ -2414,6 +2415,119 @@ class TestSWEBenchWrapperRun:
             result = await wrapper.run(body)
             assert isinstance(result, SWEBenchVerifyResponse)
             assert result.reward == 0.0
+
+    # [CUSTOM-RUN-DEADLINE 2026-12-11]
+    @staticmethod
+    def _deadline_wrapper(monkeypatch) -> SWEBenchWrapper:
+        """A wrapper without the OpenHands/harness setup _create_wrapper runs: run() needs none."""
+        monkeypatch.setattr(
+            swe_app, "get_global_config_dict", MagicMock(return_value=OmegaConf.create({"policy_model_name": "p"}))
+        )
+        monkeypatch.setattr(SWEBenchWrapper, "model_post_init", lambda self, context: None)
+        wrapper = SWEBenchWrapper(config=_minimal_server_config(), server_client=MagicMock(spec=ServerClient))
+        wrapper._sem = asyncio.Semaphore(1)
+        return wrapper
+
+    @staticmethod
+    def _run_body():
+        from nemo_gym.base_resources_server import BaseRunRequest
+
+        return BaseRunRequest(
+            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(
+                model="test-model", input=[], metadata={"instance_id": "test-1"}
+            )
+        )
+
+    @pytest.mark.asyncio
+    async def test_run_masks_a_rollout_stopped_at_the_worker_deadline(self, monkeypatch) -> None:
+        wrapper = self._deadline_wrapper(monkeypatch)
+        ray_error = Exception("ray task error")
+        ray_error.cause = RunDeadlineExceeded("the /run deadline passed (12:00:00)")
+        with patch.object(SWEBenchWrapper, "_responses", new_callable=AsyncMock, side_effect=ray_error) as responses:
+            result = await wrapper.run(self._run_body())
+
+        assert result.mask_sample is True
+        assert result.run_deadline_exceeded is True
+        assert result.reward == 0.0
+        assert result.response.output == []
+        worker_deadline = responses.await_args.args[1]
+        assert worker_deadline == pytest.approx(
+            time.time()
+            + CLIENT_TIMEOUT_SECONDS
+            - wrapper.config.run_deadline_margin_seconds
+            - wrapper.config.run_deadline_cleanup_seconds,
+            abs=5,
+        )
+
+    @pytest.mark.asyncio
+    async def test_run_returns_masked_when_the_rollout_outlives_the_deadline(self, monkeypatch) -> None:
+        wrapper = self._deadline_wrapper(monkeypatch)
+        wrapper.config.run_deadline_margin_seconds = 0
+
+        async def never_returns(*args, **kwargs):
+            await asyncio.sleep(10)
+
+        request = MagicMock(headers={RUN_DEADLINE_HEADER: str(time.time() + 0.1)})
+        with patch.object(SWEBenchWrapper, "_responses", side_effect=never_returns):
+            result = await wrapper.run(self._run_body(), request=request)
+        assert result.mask_sample is True
+        assert result.run_deadline_exceeded is True
+
+    @pytest.mark.asyncio
+    async def test_run_reraises_other_errors(self, monkeypatch) -> None:
+        wrapper = self._deadline_wrapper(monkeypatch)
+        with patch.object(SWEBenchWrapper, "_responses", new_callable=AsyncMock, side_effect=ValueError("boom")):
+            with pytest.raises(ValueError, match="boom"):
+                await wrapper.run(self._run_body())
+
+    @pytest.mark.asyncio
+    async def test_run_without_deadline(self, monkeypatch) -> None:
+        wrapper = self._deadline_wrapper(monkeypatch)
+        wrapper.config.run_deadline_margin_seconds = None
+        with patch.object(
+            SWEBenchWrapper, "_responses", new_callable=AsyncMock, side_effect=ValueError("boom")
+        ) as responses:
+            with pytest.raises(ValueError):
+                await wrapper.run(self._run_body())
+        assert responses.await_args.args[1] is None
+
+    @pytest.mark.asyncio
+    async def test_inner_responses_skips_the_rollout_when_the_deadline_passed(self, monkeypatch) -> None:
+        wrapper = self._deadline_wrapper(monkeypatch)
+        with patch.object(swe_app, "runner_ray_remote") as runner:
+            with pytest.raises(RunDeadlineExceeded, match="rollout slot"):
+                await wrapper._inner_responses(MagicMock(), MagicMock(), worker_deadline=time.time() - 1)
+        runner.options.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_worker_kills_its_containers_at_the_deadline(self) -> None:
+        run_oh = MagicMock()
+
+        async def slow():
+            await asyncio.sleep(10)
+
+        run_oh.process_single_datapoint = slow
+        run_oh.kill_active_commands = AsyncMock()
+        with pytest.raises(RunDeadlineExceeded):
+            await _process_with_deadline(run_oh, time.time() + 0.05)
+        run_oh.kill_active_commands.assert_awaited_once()
+
+        run_oh.process_single_datapoint = AsyncMock(return_value="report.json")
+        assert await _process_with_deadline(run_oh, None) == "report.json"
+
+    @pytest.mark.asyncio
+    async def test_kill_active_commands_kills_only_running_ones(self, tmp_path) -> None:
+        run_oh = RunOpenHandsAgent(config=_make_instance_config(str(tmp_path)))
+        running, finished = MagicMock(returncode=None), MagicMock(returncode=0)
+        for process in (running, finished):
+            run_oh._active_commands.append(
+                ActiveContainerCommand.model_construct(
+                    process=process, log_file=MagicMock(), log_file_path=tmp_path / "log"
+                )
+            )
+        with patch.object(swe_app, "_kill_and_reap_process", new_callable=AsyncMock) as kill:
+            await run_oh.kill_active_commands()
+        assert [c.args[0] for c in kill.await_args_list] == [running]
 
 
 ########################################

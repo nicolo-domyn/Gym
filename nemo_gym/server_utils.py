@@ -26,7 +26,7 @@ from os import environ, getenv
 from pathlib import Path
 from threading import Thread
 from traceback import format_exc, print_exc
-from typing import Any, List, Literal, Optional, TextIO, Tuple, Type, Union, Unpack
+from typing import Any, Awaitable, List, Literal, Mapping, Optional, TextIO, Tuple, Type, TypeVar, Union, Unpack
 from uuid import uuid4
 
 import orjson
@@ -116,7 +116,7 @@ def set_global_aiohttp_client(cfg: GlobalAIOHTTPAsyncClientConfig) -> ClientSess
         # timeout at all -- every call made via this global client (agent /run calls
         # included, via rollout_collection.py's _post_subroutine) can hang forever if the
         # downstream handler ever fails without an explicit sub-routine error.
-        timeout=ClientTimeout(total=3600),
+        timeout=ClientTimeout(total=CLIENT_TIMEOUT_SECONDS),
         cookie_jar=DummyCookieJar(),
     )
 
@@ -263,6 +263,70 @@ Response content: {content}""")
             # picklable and produces more informative errors.
             e.request_info = e.request_info._replace(headers=dict(e.request_info.headers))
             raise e
+
+
+# [CUSTOM-RUN-DEADLINE 2026-12-11] The global client's total timeout: a request still
+# unanswered after this long fails with asyncio.TimeoutError on the client side.
+CLIENT_TIMEOUT_SECONDS = 3600
+# Header carrying the time (epoch seconds) at which the client gives up on a request.
+RUN_DEADLINE_HEADER = "X-NeMo-Gym-Deadline"
+
+_T = TypeVar("_T")
+
+
+class RunDeadlineExceeded(Exception):
+    """[CUSTOM-RUN-DEADLINE 2026-12-11] Raised by run_with_deadline when its deadline passes."""
+
+
+def client_deadline_headers() -> dict[str, str]:
+    """[CUSTOM-RUN-DEADLINE 2026-12-11] Headers telling a server when this client gives up.
+
+    Computed before the request is sent, so time spent waiting for a pooled connection, which
+    also counts against CLIENT_TIMEOUT_SECONDS, is included.
+    """
+    return {RUN_DEADLINE_HEADER: f"{time.time() + CLIENT_TIMEOUT_SECONDS:.3f}"}
+
+
+def run_deadline(headers: Optional[Mapping[str, str]], margin_seconds: float) -> float:
+    """[CUSTOM-RUN-DEADLINE 2026-12-11] When a /run must answer by (epoch seconds).
+
+    The client's deadline from RUN_DEADLINE_HEADER, or CLIENT_TIMEOUT_SECONDS from now when the
+    header is missing or invalid, whichever comes first, minus margin_seconds. Call it as soon
+    as the request arrives: time spent queued behind the agent's semaphore counts against the
+    client's clock.
+    """
+    deadline = time.time() + CLIENT_TIMEOUT_SECONDS
+    value = (headers or {}).get(RUN_DEADLINE_HEADER)
+    if value is not None:
+        try:
+            deadline = min(deadline, float(value))
+        except ValueError:
+            pass
+    return deadline - margin_seconds
+
+
+async def run_with_deadline(awaitable: Awaitable[_T], deadline: float) -> _T:
+    """[CUSTOM-RUN-DEADLINE 2026-12-11] Await `awaitable`, cancelling it at `deadline` (epoch seconds).
+
+    Raises RunDeadlineExceeded once the cancelled awaitable has finished cleaning up. A
+    TimeoutError raised by the awaitable itself is re-raised unchanged.
+    """
+    loop = asyncio.get_running_loop()
+    timeout = asyncio.timeout_at(loop.time() + (deadline - time.time()))
+    try:
+        async with timeout:
+            return await awaitable
+    except TimeoutError:
+        if timeout.expired():
+            raise RunDeadlineExceeded(
+                f"the /run deadline passed ({time.strftime('%H:%M:%S', time.localtime(deadline))})"
+            ) from None
+        raise
+
+
+def is_run_deadline_exceeded(error: BaseException) -> bool:
+    """[CUSTOM-RUN-DEADLINE 2026-12-11] Whether `error` is, or wraps (a Ray task error), RunDeadlineExceeded."""
+    return isinstance(error, RunDeadlineExceeded) or isinstance(getattr(error, "cause", None), RunDeadlineExceeded)
 
 
 async def get_response_json(response: ClientResponse) -> Any:
