@@ -142,6 +142,11 @@ class NemoGymLLM(BaseLLM):
         message_history: list[dict[str, Any]] | None = None,
         **kwargs: Any,
     ) -> LLMResponse:
+        # [CUSTOM-CONTEXT-FULL] The flag reports whether the last call overflowed, i.e. whether
+        # the episode ended on the context limit: cleared here, set only by the overflow paths.
+        # terminus-2's _query_llm retries a ContextLengthExceededError (same prompt): a retry
+        # that fits, or fails for another reason, must not leave it set.
+        self.context_length_exceeded = False
         if message_history is None:
             message_history = []
         messages = message_history + [{"role": "user", "content": prompt}]
@@ -261,12 +266,6 @@ class NemoGymLLM(BaseLLM):
                 logprobs,
                 routed_experts,
             )
-
-        # [CUSTOM-CONTEXT-FULL] terminus-2's _query_llm retries a ContextLengthExceededError
-        # (up to 3 attempts, same prompt): if a retry fits in the context, the episode goes on,
-        # so the flag must not stay set. It reports whether the last call overflowed, i.e.
-        # whether the episode ended on the context limit.
-        self.context_length_exceeded = False
 
         return LLMResponse(
             content=content,

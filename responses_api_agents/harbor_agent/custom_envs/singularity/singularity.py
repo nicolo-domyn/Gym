@@ -32,7 +32,7 @@ import socket
 import subprocess
 import tempfile
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 import httpx
@@ -215,23 +215,56 @@ _CONTAINER_HOSTNAME = "sandbox"
 _CONTAINER_USER = "user"
 _CONTAINER_HOME = f"/home/{_CONTAINER_USER}"
 
+
+def _container_identity(fakeroot: bool) -> tuple[str, str]:
+    """[CUSTOM] The user and $HOME the container shows: root under --fakeroot, else _CONTAINER_USER.
+
+    Args:
+        fakeroot: Whether the container runs with --fakeroot.
+
+    Returns:
+        (user name, home directory).
+    """
+    return ("root", "/root") if fakeroot else (_CONTAINER_USER, _CONTAINER_HOME)
+
+
 # [CUSTOM] Shell startup files the bootstrap copies into the container's $HOME (the per-trial
 # scratch). The images' /etc/bash.bashrc sets PS1 to `\u@\h:\w\$ `, which would show the host
 # user and node (`<user>@<node>:/app$`) in every observation. A login shell (tmux runs
 # `bash --login`) reads ~/.bash_profile after /etc/profile, an interactive non-login shell reads
-# ~/.bashrc after /etc/bash.bashrc: both end with this prompt. "user", not "root": a root prompt
-# invites apt-get and writes to /usr, which fail without --fakeroot.
+# ~/.bashrc after /etc/bash.bashrc: both end with this prompt. The user part is what `whoami`
+# shows (_container_identity).
 # A login shell reads only the first of ~/.bash_profile, ~/.bash_login and ~/.profile, so
 # ~/.bash_profile sources ~/.profile (where installers add PATH or venv lines), then ~/.bashrc,
 # whose prompt wins.
-_SHELL_RC = "PS1='user@sandbox:\\w\\$ '\n"
 _SHELL_PROFILE = "[ -f ~/.profile ] && . ~/.profile\n[ -f ~/.bashrc ] && . ~/.bashrc\n"
+
+
+def _shell_rc(fakeroot: bool) -> str:
+    """[CUSTOM] ~/.bashrc of the container: the fixed prompt `<user>@_CONTAINER_HOSTNAME:<dir>$`.
+
+    Args:
+        fakeroot: Whether the container runs with --fakeroot (then the user is root).
+
+    Returns:
+        The file's content.
+    """
+    user, _ = _container_identity(fakeroot)
+    return f"PS1='{user}@{_CONTAINER_HOSTNAME}:\\w\\$ '\n"
+
 
 # [CUSTOM] Variables in which Singularity (or Apptainer) shows host paths in the container: the
 # host side of every bind (staging, trial dirs, task files) and the image's path. The
 # bootstrap removes them before setup.sh and the server: the agent's shell and the verifier
 # inherit the server's environment. (--containall already keeps the host's own variables out.)
 _HOST_PATH_ENV_VARS = ("SINGULARITY_BIND", "SINGULARITY_CONTAINER", "APPTAINER_BIND", "APPTAINER_CONTAINER")
+# [CUSTOM] Singularity exports PROMPT_COMMAND='PS1="Singularity> "; unset PROMPT_COMMAND' (and
+# PS1) into the container. The tmux shell inherits it, and it overwrites the PS1 of ~/.bashrc
+# before the first prompt: the bootstrap removes both, so _shell_rc's prompt holds.
+_PROMPT_ENV_VARS = ("PROMPT_COMMAND", "PS1")
+# [CUSTOM] (image, workdir) -> task finding the first entry of the workdir in the image ("" if
+# empty), shared by every trial of that image: see SingularityEnvironment._check_scratch_workdir_empty.
+_WORKDIR_ENTRY_CACHE: dict[tuple[str, str], asyncio.Task] = {}
 
 
 def _host_proxy(environ: Mapping[str, str]) -> urllib.parse.SplitResult | None:
@@ -324,16 +357,24 @@ def _passwd_file(uid: int, gid: int) -> str:
     )
 
 
-def _group_file(gid: int) -> str:
+def _group_file(gid: int, supplementary_gids: Iterable[int] = ()) -> str:
     """[CUSTOM] /etc/group to go with _passwd_file: the primary gid is _CONTAINER_USER.
+
+    The host user's supplementary groups get neutral names (group<gid>): without a name,
+    `groups` prints "cannot find name for group ID" on stderr, and the images'
+    /etc/bash.bashrc runs it at the start of every interactive shell.
 
     Args:
         gid: The host user's primary gid.
+        supplementary_gids: The host user's other gids (os.getgroups()).
 
     Returns:
         The file's content.
     """
-    return f"root:x:0:\nnogroup:x:65534:\n{_CONTAINER_USER}:x:{gid}:\n"
+    lines = ["root:x:0:", "nogroup:x:65534:", f"{_CONTAINER_USER}:x:{gid}:"]
+    for extra in sorted(set(supplementary_gids) - {0, 65534, gid}):
+        lines.append(f"group{extra}:x:{extra}:{_CONTAINER_USER}")
+    return "\n".join(lines) + "\n"
 
 
 def _identity_args(staging_dir: Path, fakeroot: bool) -> list[str]:
@@ -557,7 +598,8 @@ class SingularityEnvironment(BaseEnvironment):
             (default False). The bootstrap copies the task's files into the workdir, and the
             agent writes its outputs there: large files fill the overlay (ENOSPC). Only for
             images that ship nothing in the workdir (true of the harbor category images,
-            whose /app is empty): --scratch hides what the image has there.
+            whose /app is empty): --scratch hides what the image has there, so start() fails
+            if the image has anything there (_check_scratch_workdir_empty).
             Ignored when the workdir is / or already lies under /tmp or $HOME.
         singularity_network_isolation: [CUSTOM] Run every container in its own network
             namespace with only loopback (default True; see _start_isolated_server). The
@@ -807,14 +849,14 @@ class SingularityEnvironment(BaseEnvironment):
         # [CUSTOM] Imported by the server (--proxy-forward) and run by bootstrap during setup.sh.
         shutil.copy(Path(__file__).parent / "proxy_forwarder.py", self._staging_dir / "proxy_forwarder.py")
         # [CUSTOM] Shell startup files with a fixed prompt, copied into $HOME by bootstrap.
-        (self._staging_dir / "bashrc").write_text(_SHELL_RC)
+        (self._staging_dir / "bashrc").write_text(_shell_rc(self._fakeroot))
         (self._staging_dir / "bash_profile").write_text(_SHELL_PROFILE)
         # [CUSTOM] Bound over /etc/hosts, and without --fakeroot over /etc/passwd and /etc/group
         # (see _identity_args).
         (self._staging_dir / "hosts").write_text(_hosts_file(_CONTAINER_HOSTNAME))
         if not self._fakeroot:
             (self._staging_dir / "passwd").write_text(_passwd_file(os.getuid(), os.getgid()))
-            (self._staging_dir / "group").write_text(_group_file(os.getgid()))
+            (self._staging_dir / "group").write_text(_group_file(os.getgid(), os.getgroups()))
         # [CUSTOM] Without --fakeroot Singularity sets $HOME to the host home path: the bootstrap
         # sets HOME, USER and LOGNAME to match _passwd_file.
         identity_env = (
@@ -834,8 +876,9 @@ class SingularityEnvironment(BaseEnvironment):
             "# First arg is WORKDIR (container cwd), rest are server args.\n"
             'export WORKDIR="${1:-/app}"; shift\n'
             'export HARBOR_STAGING="/staging/env_files"\n'
-            "# [CUSTOM] No host paths in the environment: see _HOST_PATH_ENV_VARS.\n"
-            f"unset {' '.join(_HOST_PATH_ENV_VARS)}\n"
+            "# [CUSTOM] No host paths in the environment, and no Singularity prompt overriding\n"
+            "# ~/.bashrc's: see _HOST_PATH_ENV_VARS and _PROMPT_ENV_VARS.\n"
+            f"unset {' '.join(_HOST_PATH_ENV_VARS + _PROMPT_ENV_VARS)}\n"
             f"{identity_env}"
             "\n"
             'mkdir -p "$WORKDIR"\n'
@@ -845,7 +888,7 @@ class SingularityEnvironment(BaseEnvironment):
             'mkdir -p "$TMUX_TMPDIR"\n'
             "\n"
             "# [CUSTOM] Fixed shell prompt (user@sandbox) instead of the host user and node: see\n"
-            "# _SHELL_RC. $HOME is the container's fresh scratch, so nothing of the host is touched.\n"
+            "# _shell_rc. $HOME is the container's fresh scratch, so nothing of the host is touched.\n"
             'if [ -n "${HOME:-}" ] && [ -d "$HOME" ]; then\n'
             '    cp /staging/bashrc "$HOME/.bashrc"\n'
             '    cp /staging/bash_profile "$HOME/.bash_profile"\n'
@@ -922,6 +965,8 @@ class SingularityEnvironment(BaseEnvironment):
         last_error = None
 
         for port_attempt in range(max_port_retries):
+            # [CUSTOM] Every attempt gets a fresh scratch (see _new_scratch_dir).
+            await self._new_scratch_dir()
             # Reserve a port - keeps socket bound to minimize race window
             reserved_socket, port = self._reserve_port()
             self._server_port = port
@@ -1064,6 +1109,7 @@ class SingularityEnvironment(BaseEnvironment):
         elif self.task_env_config.allow_internet:
             self.logger.warning("No proxy in SINGULARITYENV_HTTP(S)_PROXY: the container has no internet access")
 
+        await self._new_scratch_dir()
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             listener.bind(str(exec_socket))
@@ -1123,7 +1169,9 @@ class SingularityEnvironment(BaseEnvironment):
         self._memory_watchdog_task = asyncio.create_task(self._memory_watchdog())
 
     def _singularity_exec_args(self) -> list[str]:
-        """Options of `singularity exec` common to both server modes; makes a new scratch dir.
+        """Options of `singularity exec` common to both server modes.
+
+        [CUSTOM] Uses the scratch directory _new_scratch_dir made for this attempt.
 
         Note: --memory and --cpus flags are NOT used because they require cgroups support
         (systemd running as init), which is typically not available on HPC clusters.
@@ -1158,22 +1206,14 @@ class SingularityEnvironment(BaseEnvironment):
                 part = part.strip()
                 if part:
                     no_mount_args.extend(["--no-mount", part])
-        # [CUSTOM] Fresh host-side scratch for /tmp and $HOME (see singularity_scratch_dir in
-        # the class docstring). Recreated on every attempt so a retry never sees what a
-        # failed attempt wrote. Inside the container $HOME is /root under --fakeroot, else
-        # _CONTAINER_HOME (see _identity_args); --scratch puts an empty directory over that
-        # path, the host home itself is never mounted.
-        self._remove_scratch_dir()
-        if self._scratch_base:
-            Path(self._scratch_base).mkdir(parents=True, exist_ok=True)
-        self._scratch_dir = Path(tempfile.mkdtemp(prefix="singularity_scratch_", dir=self._scratch_base))
-        container_home = "/root" if self._fakeroot else _CONTAINER_HOME
-        scratch_args = ["-W", str(self._scratch_dir), "--scratch", "/tmp", "--scratch", container_home]
+        # [CUSTOM] /tmp and $HOME on this attempt's host-side scratch (_new_scratch_dir). Inside
+        # the container $HOME is _container_home (see _identity_args); --scratch puts an empty
+        # directory over that path, the host home is never mounted.
+        assert self._scratch_dir is not None, "call _new_scratch_dir first"
+        scratch_args = ["-W", str(self._scratch_dir), "--scratch", "/tmp", "--scratch", self._container_home]
         # [CUSTOM] singularity_scratch_workdir: the workdir out of the 64 MiB overlay as well.
-        workdir = Path(self._workdir)
-        if self._scratch_workdir and workdir != Path("/"):
-            if not any(workdir.is_relative_to(p) for p in (Path("/tmp"), Path(container_home))):
-                scratch_args += ["--scratch", self._workdir]
+        if self._workdir_on_scratch:
+            scratch_args += ["--scratch", self._workdir]
         return [
             *no_mount_args,
             "--pwd",
@@ -1209,6 +1249,98 @@ class SingularityEnvironment(BaseEnvironment):
             "--workdir",
             self._workdir,
         ]
+
+    @property
+    def _container_home(self) -> str:
+        """[CUSTOM] $HOME in the container (_container_identity)."""
+        return _container_identity(self._fakeroot)[1]
+
+    @property
+    def _workdir_on_scratch(self) -> bool:
+        """[CUSTOM] Whether the workdir gets its own --scratch (singularity_scratch_workdir).
+
+        Not for / , nor for a workdir already under /tmp or $HOME, which are on the scratch.
+        """
+        workdir = Path(self._workdir)
+        if not self._scratch_workdir or workdir == Path("/"):
+            return False
+        return not any(workdir.is_relative_to(p) for p in (Path("/tmp"), Path(self._container_home)))
+
+    async def _check_scratch_workdir_empty(self) -> None:
+        """[CUSTOM] Fail if the image ships files in a workdir that --scratch would hide.
+
+        --scratch puts an empty directory over the workdir, hiding what the image has there
+        (e.g. a ${WORKDIR}/.venv the bootstrap would look for uvicorn in). The harbor category
+        images have an empty /app; a new image that does not would break quietly. Checked
+        once per image and workdir (_WORKDIR_ENTRY_CACHE: concurrent trials of one image await
+        the same task); `find -print -quit` stops at the first entry. If the check itself
+        cannot run, a warning is logged and the trial goes on.
+
+        Raises:
+            RuntimeError: if the image has an entry in the workdir.
+        """
+        if not self._workdir_on_scratch:
+            return
+        key = (str(self._sif_path), self._workdir)
+        if key not in _WORKDIR_ENTRY_CACHE:
+            _WORKDIR_ENTRY_CACHE[key] = asyncio.create_task(self._first_workdir_entry())
+        try:
+            # shield: a trial cancelled while waiting must not cancel the check the others share.
+            entry = await asyncio.shield(_WORKDIR_ENTRY_CACHE[key])
+        except Exception as e:
+            _WORKDIR_ENTRY_CACHE.pop(key, None)
+            self.logger.warning(f"Could not check that {self._workdir} is empty in {self._sif_path}: {e}")
+            return
+        if entry:
+            raise RuntimeError(
+                f"{self._sif_path} has files in its workdir ({entry}), which singularity_scratch_workdir "
+                "would hide: turn it off for this image"
+            )
+
+    async def _first_workdir_entry(self) -> str:
+        """[CUSTOM] The first entry of the workdir in the image, or "" if it is empty or missing.
+
+        Raises:
+            RuntimeError: if singularity fails without printing an entry.
+        """
+        cmd = [
+            "singularity",
+            "exec",
+            "--containall",
+            "--no-mount",
+            "home,tmp,bind-paths",
+            str(self._sif_path),
+            "find",
+            self._workdir,
+            "-mindepth",
+            "1",
+            "-maxdepth",
+            "1",
+            "-print",
+            "-quit",
+        ]
+        process = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True
+        )
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=120)
+        entry = stdout.decode(errors="replace").strip()
+        # find exits 1 on a missing workdir (the bootstrap creates it): empty, not an error.
+        if process.returncode not in (0, 1) or (process.returncode == 1 and b"No such file" not in stderr):
+            raise RuntimeError(stderr.decode(errors="replace").strip() or f"exit code {process.returncode}")
+        return entry
+
+    async def _new_scratch_dir(self) -> None:
+        """[CUSTOM] Replace the scratch directory with a new, empty one under singularity_scratch_dir.
+
+        Called before every start attempt, so a retry never sees what a failed attempt wrote.
+        The old one is removed in a thread: with the workdir on it, it can hold many files
+        (pip installs, venvs), and removing them inline would block the event loop for all
+        trials. The base directory is created if missing.
+        """
+        await asyncio.to_thread(self._remove_scratch_dir)
+        if self._scratch_base:
+            Path(self._scratch_base).mkdir(parents=True, exist_ok=True)
+        self._scratch_dir = Path(tempfile.mkdtemp(prefix="singularity_scratch_", dir=self._scratch_base))
 
     def _remove_scratch_dir(self) -> None:
         """[CUSTOM] Delete this container's scratch directory (its /tmp, $HOME and maybe workdir)."""
@@ -1382,6 +1514,8 @@ class SingularityEnvironment(BaseEnvironment):
             self._sif_path = Path(self.task_env_config.docker_image)
         else:
             self._sif_path = await self._convert_docker_to_sif(self.task_env_config.docker_image)
+        # [CUSTOM] singularity_scratch_workdir must not hide what the image has in its workdir.
+        await self._check_scratch_workdir_empty()
 
         # Start the FastAPI server
         await self._start_server()
@@ -1447,8 +1581,7 @@ class SingularityEnvironment(BaseEnvironment):
         # Cleanup staging directory
         if self._staging_dir and self._staging_dir.exists():
             shutil.rmtree(self._staging_dir, ignore_errors=True)
-        # [CUSTOM] In a thread: with the workdir on it, the scratch can hold many files (pip
-        # installs, venvs), and removing them inline would block the event loop for all trials.
+        # [CUSTOM] In a thread: see _new_scratch_dir.
         await asyncio.to_thread(self._remove_scratch_dir)
 
         # [CUSTOM] Per-trial environment metrics for harbor_agent/app.py. Written here because

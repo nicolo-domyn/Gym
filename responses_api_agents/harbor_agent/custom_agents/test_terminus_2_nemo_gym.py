@@ -26,7 +26,9 @@ from harbor.agents.terminus_2.tmux_session import TmuxSession
 from responses_api_agents.harbor_agent.custom_agents.llms.nemo_gym_llm import NemoGymLLM
 from responses_api_agents.harbor_agent.custom_agents.terminus_2_nemo_gym import (
     Terminus2NemoGym,
+    _owner,
     _RedactingTmuxSession,
+    host_path_prefixes,
     redact_identity,
 )
 
@@ -78,38 +80,113 @@ def test_attach_routed_experts_skips_steps_without_rollout_details():
     agent._dump_trajectory.assert_not_called()
 
 
+# A container's mount table: binds from Lustre (shown relative to the filesystem root), from a
+# per-user node-local bind, and from a path with a space.
+_CONTAINER_MOUNTINFO = (
+    "800 790 0:50 / / ro - squashfs /dev/loop1 ro\n"
+    "812 790 0:52 /fast/PROJ/jdoe/harbor_scratch/1/singularity_scratch_x/scratch/app /app rw - lustre l rw\n"
+    "813 790 253:2 /tmp/jdoe/staging_x /staging rw - xfs /dev/local rw\n"
+    "814 790 253:3 /my\\040disk/x/jdoe/y /logs/agent rw - xfs /dev/other rw\n"
+)
+
+
+def test_host_path_prefixes_from_container_mount_table():
+    """Every path in the table gives its prefix up to the user, escaped and decoded."""
+    assert host_path_prefixes(_CONTAINER_MOUNTINFO, ["jdoe"]) == {
+        "/fast/PROJ/jdoe": "/fast/PROJ/user",
+        "/tmp/jdoe": "/tmp/user",
+        "/my\\040disk/x/jdoe": "/my\\040disk/x/user",
+        "/my disk/x/jdoe": "/my disk/x/user",
+    }
+
+
+def test_host_path_prefixes_skip_first_component_and_neutral_users():
+    """/<user> alone is never a prefix: with a user like `app` it would match /app."""
+    assert host_path_prefixes("1 0 0:1 /srv/data /app rw - xfs /dev/x rw", ["app"]) == {}
+    assert host_path_prefixes("1 0 0:1 /x/root/y /z rw", ["root"]) == {}
+    assert host_path_prefixes(_CONTAINER_MOUNTINFO, [None]) == {}
+
+
 def test_redact_identity_mount_table():
-    """The cluster user in the host side of the binds (mountinfo, findmnt) becomes the container's user."""
-    mountinfo = (
-        "812 790 0:52 /scratch/project/jdoe/harbor_scratch/123/singularity_scratch_x/scratch/app /app rw\n"
-        "813 790 0:52 /scratch/project/jdoe/harbor_jobs/t1/agent /logs/agent rw\n"
-    )
-    assert redact_identity(mountinfo, "jdoe", "node0001") == mountinfo.replace("/jdoe/", "/user/")
+    """The host side of the binds (mountinfo, findmnt) shows the container's user, not the cluster one."""
+    prefixes = host_path_prefixes(_CONTAINER_MOUNTINFO, ["jdoe"])
+    findmnt = "|-/app lscratch[/fast/PROJ/jdoe/harbor_scratch/1/singularity_scratch_x/scratch/app]\n"
+    text = _CONTAINER_MOUNTINFO + findmnt
+    assert redact_identity(text, prefixes, "node0001") == text.replace("/jdoe/", "/user/")
+
+
+def test_redact_identity_leaves_common_word_users_alone():
+    """With a user name that is a common word, only the host prefixes change, not /app or file text."""
+    prefixes = host_path_prefixes("812 790 0:52 /fast/PROJ/app/harbor_scratch/x /app rw", ["app"])
+    text = "cat /app/data.txt\nuser app data\n812 790 0:52 /fast/PROJ/app/harbor_scratch/x /app rw"
+    assert redact_identity(text, prefixes, None) == text.replace("/PROJ/app/", "/PROJ/user/")
 
 
 def test_redact_identity_full_hostname_and_short_name():
     text = "TARGET SOURCE\n/app node0001.cluster.local:/scratch[/x]\nnode node0001"
-    assert redact_identity(text, "jdoe", "node0001.cluster.local") == (
+    assert redact_identity(text, {}, "node0001.cluster.local") == (
         "TARGET SOURCE\n/app sandbox:/scratch[/x]\nnode sandbox"
     )
 
 
 def test_redact_identity_leaves_longer_words_and_neutral_names_alone():
-    text = "user@sandbox:/app$ echo jdoex xjdoe jdoe-x node00012"
-    assert redact_identity(text, "jdoe", "node0001") == text
-    assert redact_identity("root@x:/# ls /root", "root", None) == "root@x:/# ls /root"
-    assert redact_identity("localhost:8000", None, "localhost") == "localhost:8000"
-    assert redact_identity("", "jdoe", "node0001") == ""
+    prefixes = {"/fast/PROJ/jdoe": "/fast/PROJ/user"}
+    text = "user@sandbox:/app$ ls /fast/PROJ/jdoex /fast/PROJ/jdoe.bak node00012"
+    assert redact_identity(text, prefixes, "node0001") == text
+    assert redact_identity("localhost:8000", {}, "localhost") == "localhost:8000"
+    assert redact_identity("", prefixes, "node0001") == ""
 
 
-def test_redacting_session_hides_this_process_identity():
-    """The session redacts the names of the user and node the containers run as."""
+def _redacting_session(
+    mountinfo_result: SimpleNamespace, environment_dir: Path = Path("/missing")
+) -> _RedactingTmuxSession:
     session = _RedactingTmuxSession.__new__(_RedactingTmuxSession)
     with patch.object(TmuxSession, "__init__", return_value=None):
         _RedactingTmuxSession.__init__(session)
     session._redact_user, session._redact_hostname = "jdoe", "node0001"
-    with patch.object(TmuxSession, "capture_pane", AsyncMock(return_value="/jdoe/harbor_scratch on node0001")):
-        assert asyncio.run(session.capture_pane(capture_entire=True)) == "/user/harbor_scratch on sandbox"
+    session.environment = SimpleNamespace(
+        exec=AsyncMock(return_value=mountinfo_result), environment_dir=environment_dir
+    )
+    return session
+
+
+def test_redacting_session_hides_task_store_owner(tmp_path: Path):
+    """The owner of the task's directory (a colleague's task store) is hidden as well."""
+    mountinfo = (
+        _CONTAINER_MOUNTINFO + "815 790 0:52 /large/ue/colleague/tasks/t1/environment/files /staging/env_files ro\n"
+    )
+    session = _redacting_session(SimpleNamespace(return_code=0, stdout=mountinfo), environment_dir=tmp_path)
+    with (
+        patch.object(Path, "owner", lambda self: "colleague" if self == tmp_path else "other"),
+        patch.object(TmuxSession, "capture_pane", AsyncMock(return_value=mountinfo)),
+    ):
+        redacted = asyncio.run(session.capture_pane())
+    assert "/large/ue/user/tasks/t1/environment/files" in redacted
+    assert "colleague" not in redacted and "jdoe" not in redacted
+
+
+def test_owner_of_missing_path_is_none(tmp_path: Path):
+    assert _owner(tmp_path / "missing") is None
+
+
+def test_redacting_session_hides_this_process_identity():
+    """The session reads the container's mount table once and redacts its host paths and the node."""
+    session = _redacting_session(SimpleNamespace(return_code=0, stdout=_CONTAINER_MOUNTINFO))
+    pane = "/fast/PROJ/jdoe/harbor_scratch on node0001"
+    with patch.object(TmuxSession, "capture_pane", AsyncMock(return_value=pane)):
+        for _ in range(2):
+            redacted = asyncio.run(session.capture_pane(capture_entire=True))
+            assert redacted == "/fast/PROJ/user/harbor_scratch on sandbox"
+    session.environment.exec.assert_awaited_once_with("cat /proc/self/mountinfo")
+
+
+def test_redacting_session_retries_unreadable_mount_table():
+    """If the mount table cannot be read, the node is still hidden and the next capture tries again."""
+    session = _redacting_session(SimpleNamespace(return_code=1, stdout=""))
+    with patch.object(TmuxSession, "capture_pane", AsyncMock(return_value="on node0001")):
+        for _ in range(2):
+            assert asyncio.run(session.capture_pane()) == "on sandbox"
+    assert session.environment.exec.await_count == 2
 
 
 def test_setup_uses_redacting_session_and_matches_parent():

@@ -32,30 +32,34 @@ from responses_api_agents.harbor_agent.custom_envs.singularity.singularity impor
     _CONTAINER_HOSTNAME,
     _CONTAINER_USER,
     _HOST_PATH_ENV_VARS,
+    _PROMPT_ENV_VARS,
     _SHELL_PROFILE,
-    _SHELL_RC,
+    _WORKDIR_ENTRY_CACHE,
     SingularityEnvironment,
     _group_file,
     _passwd_file,
     _resolve_dockerfile_workdir,
     _rmtree_writable,
+    _shell_rc,
 )
 
 
 def _exec_env(tmp_path: Path, workdir: str, scratch_workdir: bool, fakeroot: bool = False) -> SimpleNamespace:
     """The attributes _singularity_exec_args reads, for a container that is never started."""
     trial = tmp_path / "trial"
-    return SimpleNamespace(
+    env = SimpleNamespace(
         environment_dir=tmp_path / "environment",
         trial_paths=SimpleNamespace(verifier_dir=trial / "verifier", agent_dir=trial / "agent"),
         _staging_dir=tmp_path / "staging",
         _singularity_no_mount=None,
-        _remove_scratch_dir=lambda: None,
-        _scratch_base=str(tmp_path / "scratch" / "base"),
+        _scratch_dir=tmp_path / "scratch" / "base" / "singularity_scratch_x",
         _scratch_workdir=scratch_workdir,
         _fakeroot=fakeroot,
         _workdir=workdir,
     )
+    env._container_home = SingularityEnvironment._container_home.fget(env)
+    env._workdir_on_scratch = SingularityEnvironment._workdir_on_scratch.fget(env)
+    return env
 
 
 def _scratch_paths(args: list[str]) -> list[str]:
@@ -68,9 +72,26 @@ class TestScratchWorkdir:
         env = _exec_env(tmp_path, "/app", scratch_workdir=True)
         args = SingularityEnvironment._singularity_exec_args(env)
         assert _scratch_paths(args) == ["/tmp", _CONTAINER_HOME, "/app"]
-        # The base directory is created, and the container's scratch is a new directory in it.
-        assert env._scratch_dir.parent == tmp_path / "scratch" / "base"
         assert args[args.index("-W") + 1] == str(env._scratch_dir)
+
+    def test_new_scratch_dir_replaces_the_old_one(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        """The old scratch is removed in a thread; the new one is made in the base, created if missing."""
+        in_thread = []
+
+        async def fake_to_thread(func, *args):
+            in_thread.append(func)
+            return func(*args)
+
+        monkeypatch.setattr(singularity.asyncio, "to_thread", fake_to_thread)
+        old = tmp_path / "old"
+        (old / "app").mkdir(parents=True)
+        env = SimpleNamespace(_scratch_dir=old, _scratch_base=str(tmp_path / "scratch" / "base"))
+        env._remove_scratch_dir = lambda: SingularityEnvironment._remove_scratch_dir(env)
+        asyncio.run(SingularityEnvironment._new_scratch_dir(env))
+        assert in_thread == [env._remove_scratch_dir]
+        assert not old.exists()
+        assert env._scratch_dir.parent == tmp_path / "scratch" / "base"
+        assert env._scratch_dir.is_dir() and not any(env._scratch_dir.iterdir())
 
     def test_off_by_default_in_overlay(self, tmp_path: Path) -> None:
         args = SingularityEnvironment._singularity_exec_args(_exec_env(tmp_path, "/app", scratch_workdir=False))
@@ -109,11 +130,14 @@ class TestIdentity:
 
     def test_isolated_path_adds_no_second_hostname(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """--hostname comes from _singularity_exec_args, shared with the non-isolated path."""
-        seen = {}
+        seen = {"calls": []}
 
         async def fake_exec(*cmd, **kwargs):
             seen["cmd"] = list(cmd)
             raise RuntimeError("not started")
+
+        async def new_scratch_dir():
+            seen["calls"].append("new scratch")
 
         monkeypatch.setattr(singularity.asyncio, "create_subprocess_exec", fake_exec)
         with tempfile.TemporaryDirectory(prefix="hbt-", dir="/tmp") as d:
@@ -121,7 +145,8 @@ class TestIdentity:
                 _socket_base=d,
                 task_env_config=SimpleNamespace(allow_internet=False),
                 logger=logging.getLogger("test"),
-                _singularity_exec_args=lambda: ["--hostname", _CONTAINER_HOSTNAME],
+                _new_scratch_dir=new_scratch_dir,
+                _singularity_exec_args=lambda: seen["calls"].append("args") or ["--hostname", _CONTAINER_HOSTNAME],
                 _sif_path=Path("image.sif"),
                 _bootstrap_cmd=lambda server_args: ["bootstrap", *server_args],
             )
@@ -129,6 +154,35 @@ class TestIdentity:
                 asyncio.run(SingularityEnvironment._start_isolated_server(env))
         assert seen["cmd"].count("--hostname") == 1
         assert "/etc/hosts" not in " ".join(seen["cmd"])
+        # The options use a scratch made for this attempt.
+        assert seen["calls"] == ["new scratch", "args"]
+
+    def test_tcp_path_makes_new_scratch_per_attempt(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        """Each attempt of the shared-network path gets a new scratch before its options are built."""
+        calls = []
+
+        async def new_scratch_dir():
+            calls.append("new scratch")
+
+        async def fake_exec(*cmd, **kwargs):
+            raise RuntimeError("not started")
+
+        monkeypatch.setattr(singularity.asyncio, "create_subprocess_exec", fake_exec)
+        monkeypatch.setattr(singularity.tempfile, "mkdtemp", lambda prefix: str(tmp_path / "staging"))
+        (tmp_path / "staging").mkdir()
+        env = SimpleNamespace(
+            _fakeroot=False,
+            _network_isolation=False,
+            _new_scratch_dir=new_scratch_dir,
+            _reserve_port=lambda: (SimpleNamespace(close=lambda: None), 1),
+            _singularity_exec_args=lambda: calls.append("args") or [],
+            _sif_path=Path("image.sif"),
+            _bootstrap_cmd=lambda server_args: ["bootstrap", *server_args],
+            logger=logging.getLogger("test"),
+        )
+        with pytest.raises(RuntimeError, match="not started"):
+            asyncio.run(SingularityEnvironment._start_server(env))
+        assert calls == ["new scratch", "args"]
 
     def test_passwd_and_group_files(self) -> None:
         passwd = {line.split(":")[0]: line.split(":") for line in _passwd_file(1234, 5678).splitlines()}
@@ -138,28 +192,58 @@ class TestIdentity:
         assert group[_CONTAINER_USER][2] == "5678"
         assert group["root"][2] == "0"
 
+    def test_supplementary_groups_get_neutral_names(self) -> None:
+        """Every gid of the host user has a name, so `groups` prints no "cannot find name" errors."""
+        group = {line.split(":")[0]: line.split(":") for line in _group_file(5678, [5678, 0, 42, 7]).splitlines()}
+        assert set(group) == {"root", "nogroup", _CONTAINER_USER, "group7", "group42"}
+        assert group["group42"] == ["group42", "x", "42", _CONTAINER_USER]
 
-@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
-@pytest.mark.parametrize("shell_args", [["--login", "-i"], ["-i"]], ids=["login", "interactive"])
-def test_prompt_from_startup_files(tmp_path: Path, shell_args: list[str]) -> None:
-    """With the files bootstrap copies into $HOME, login and interactive shells show user@sandbox."""
-    (tmp_path / ".bashrc").write_text(_SHELL_RC)
-    (tmp_path / ".bash_profile").write_text(_SHELL_PROFILE)
+
+# What Singularity exports into the container (SingularityPRO 4.3, Apptainer): before the first
+# prompt, PROMPT_COMMAND overwrites the PS1 of ~/.bashrc.
+_SINGULARITY_PROMPT_ENV = {"PROMPT_COMMAND": 'PS1="Singularity> "; unset PROMPT_COMMAND', "PS1": "Singularity> "}
+
+
+def _prompt_seen(home: Path, shell_args: list[str], bootstrap_unset: bool = True) -> str:
+    """The PS1 an interactive shell has after its first prompt, started as tmux does in the container.
+
+    The commands come on stdin, so the shell prints its prompts and runs PROMPT_COMMAND as in a
+    tmux pane (`bash -c` would run neither). The outer shell is the bootstrap's unset.
+    """
+    unset = f"unset {' '.join(_HOST_PATH_ENV_VARS + _PROMPT_ENV_VARS)}; " if bootstrap_unset else ""
     r = subprocess.run(
-        ["bash", *shell_args, "-c", 'printf "%s" "$PS1"'],
-        env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin", "TERM": "dumb"},
-        stdin=subprocess.DEVNULL,
+        ["bash", "-c", f"{unset}exec bash {' '.join(shell_args)}"],
+        input='printf "[%s]" "$PS1"\nexit\n',
+        env={"HOME": str(home), "PATH": "/usr/bin:/bin", "TERM": "dumb", **_SINGULARITY_PROMPT_ENV},
         capture_output=True,
         text=True,
         timeout=30,
     )
-    assert r.stdout == "user@sandbox:\\w\\$ "
+    return r.stdout
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+@pytest.mark.parametrize("shell_args", [["--login", "-i"], ["-i"]], ids=["login", "interactive"])
+@pytest.mark.parametrize(("fakeroot", "user"), [(False, _CONTAINER_USER), (True, "root")], ids=["user", "fakeroot"])
+def test_prompt_from_startup_files(tmp_path: Path, shell_args: list[str], fakeroot: bool, user: str) -> None:
+    """With the files bootstrap copies into $HOME and its unset, the shells show <user>@sandbox."""
+    (tmp_path / ".bashrc").write_text(_shell_rc(fakeroot))
+    (tmp_path / ".bash_profile").write_text(_SHELL_PROFILE)
+    assert _prompt_seen(tmp_path, shell_args) == f"[{user}@{_CONTAINER_HOSTNAME}:\\w\\$ ]"
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_singularity_prompt_command_wins_without_unset(tmp_path: Path) -> None:
+    """Control: without the bootstrap's unset, Singularity's PROMPT_COMMAND replaces our prompt."""
+    (tmp_path / ".bashrc").write_text(_shell_rc(False))
+    (tmp_path / ".bash_profile").write_text(_SHELL_PROFILE)
+    assert _prompt_seen(tmp_path, ["--login", "-i"], bootstrap_unset=False) == "[Singularity> ]"
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
 def test_login_shell_still_reads_profile(tmp_path: Path) -> None:
     """What an installer appends to ~/.profile reaches the login shell, and the prompt stays ours."""
-    (tmp_path / ".bashrc").write_text(_SHELL_RC)
+    (tmp_path / ".bashrc").write_text(_shell_rc(False))
     (tmp_path / ".bash_profile").write_text(_SHELL_PROFILE)
     (tmp_path / ".profile").write_text("export FROM_PROFILE=1\nPS1='other$ '\n")
     r = subprocess.run(
@@ -242,3 +326,57 @@ class TestDockerfileWorkdir:
     def test_no_dockerfile(self, tmp_path: Path) -> None:
         env = SimpleNamespace(_workdir_override=None, _dockerfile_path=tmp_path / "none")
         assert SingularityEnvironment._resolve_workdir(env) == "/app"
+
+
+class TestScratchWorkdirCheck:
+    """start() fails when --scratch would hide what the image has in its workdir."""
+
+    @staticmethod
+    def _env(entry, scratch_workdir: bool = True, sif: str = "image.sif") -> SimpleNamespace:
+        env = SimpleNamespace(
+            _sif_path=Path(sif),
+            _workdir="/app",
+            _workdir_on_scratch=scratch_workdir,
+            logger=logging.getLogger("test"),
+            probes=0,
+        )
+
+        async def first_entry() -> str:
+            env.probes += 1
+            await asyncio.sleep(0)
+            if isinstance(entry, Exception):
+                raise entry
+            return entry
+
+        env._first_workdir_entry = first_entry
+        return env
+
+    @pytest.fixture(autouse=True)
+    def _clear_cache(self):
+        _WORKDIR_ENTRY_CACHE.clear()
+        yield
+        _WORKDIR_ENTRY_CACHE.clear()
+
+    def test_empty_workdir_passes_and_is_checked_once(self) -> None:
+        async def run(envs):
+            await asyncio.gather(*(SingularityEnvironment._check_scratch_workdir_empty(e) for e in envs))
+
+        envs = [self._env("") for _ in range(4)]
+        asyncio.run(run(envs))
+        assert sum(e.probes for e in envs) == 1
+
+    def test_image_with_files_in_workdir_fails(self) -> None:
+        with pytest.raises(RuntimeError, match=r"/app/.venv.*singularity_scratch_workdir"):
+            asyncio.run(SingularityEnvironment._check_scratch_workdir_empty(self._env("/app/.venv")))
+
+    def test_not_checked_when_workdir_stays_in_overlay(self) -> None:
+        env = self._env("/app/.venv", scratch_workdir=False)
+        asyncio.run(SingularityEnvironment._check_scratch_workdir_empty(env))
+        assert env.probes == 0
+
+    def test_failed_check_warns_and_is_retried(self, caplog: pytest.LogCaptureFixture) -> None:
+        env = self._env(RuntimeError("FATAL: image not found"))
+        with caplog.at_level(logging.WARNING):
+            asyncio.run(SingularityEnvironment._check_scratch_workdir_empty(env))
+        assert "Could not check" in caplog.text
+        assert not _WORKDIR_ENTRY_CACHE

@@ -66,7 +66,8 @@ Common `harbor_environment_kwargs` for this environment:
   removed by job id.
 - `singularity_scratch_workdir`: put the workdir on that scratch directory too (default
   `false`), out of the 64 MiB `--writable-tmpfs` overlay. Only for images that ship nothing
-  in the workdir: the scratch directory hides what the image has there.
+  in the workdir: the scratch directory hides what the image has there, so the container
+  fails to start if the image has anything there (checked once per image).
 - `singularity_network_isolation`: run each container in its own network namespace
   (default `true`, see "Container network" below).
 - `singularity_socket_dir`: host directory for the per-container unix sockets of network
@@ -102,15 +103,24 @@ In both modes the container shows neither the node nor the cluster user:
   resolved by the cluster DNS.
 - **User.** Without `--fakeroot`, generated `/etc/passwd` and `/etc/group` are bound
   read-only: the host uid and gid are `user`, with home `/home/user` on the scratch
-  directory, so `whoami`, `id`, `ls -l` and `$HOME` do not show the cluster user. Other
-  image users show as numeric uids. Under `--fakeroot` the user is `root`.
-- **Prompt.** `user@sandbox:<dir>$`, set by a `.bashrc` and `.bash_profile` that bootstrap
-  copies into `$HOME` (the images' `/etc/bash.bashrc` would show the host user and node).
-  `.bash_profile` sources `~/.profile` first, so what installers write there still applies.
+  directory, so `whoami`, `id`, `ls -l` and `$HOME` do not show the cluster user. The host
+  user's other groups are named `group<gid>` (without a name, `groups`, which the images'
+  `/etc/bash.bashrc` runs in every shell, prints an error). Other image users show as numeric
+  uids. Under `--fakeroot` the user is `root`.
+- **Prompt.** `user@sandbox:<dir>$` (`root@sandbox:<dir>$` under `--fakeroot`), set by a
+  `.bashrc` and `.bash_profile` that bootstrap copies into `$HOME` (the images'
+  `/etc/bash.bashrc` would show the host user and node). The bootstrap also unsets the
+  `PROMPT_COMMAND` and `PS1` that Singularity exports, which would replace this prompt with
+  `Singularity> `. `.bash_profile` sources `~/.profile` first, so what installers write there
+  still applies.
 - **Host paths.** The mount table (`/proc/self/mountinfo`, `findmnt`) shows the host side of
-  each bind, which can hold the cluster user name. `Terminus2NemoGym` replaces the cluster
-  user and node names with `user` and `sandbox` in the terminal text the model reads; those
-  host paths are unreachable from the container, so nothing usable changes.
+  each bind, which can hold the cluster user name, or that of a colleague owning the task
+  store (bound at `/staging/env_files`). `Terminus2NemoGym` reads the container's mount
+  table once per trial and, in the terminal text the model reads, replaces each host path
+  prefix ending at one of those two names (e.g. `/fast/<project>/<user>`) with the same
+  prefix ending at `user`, and the node name with `sandbox`. The bare user name is left alone, since
+  it can be a common word (`app`). Those host paths are unreachable from the container, so
+  nothing usable changes.
 
 The proxy should refuse non-public destinations (squidward `DENY_NON_PUBLIC_DST=true`):
 otherwise cluster services on ports 80/443 stay reachable through it. With `false` the

@@ -19,6 +19,7 @@ import pwd
 import re
 import socket
 import time
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, Literal
 
@@ -37,51 +38,112 @@ from responses_api_agents.harbor_agent.custom_envs.singularity.singularity impor
 )
 
 
-def redact_identity(text: str, user: str | None, hostname: str | None) -> str:
-    """[CUSTOM] Replace the cluster user and node names in terminal text with the container's.
+def host_path_prefixes(mountinfo: str, users: Iterable[str | None]) -> dict[str, str]:
+    """[CUSTOM] Host path prefixes in a container's mount table that name a cluster user.
+
+    The container's /proc/self/mountinfo lists the host side of each bind (the path within its
+    filesystem, e.g. /fast/<project>/<user>/harbor_scratch/... for a Lustre bind), and findmnt
+    shows the same paths. For every path in the table with one of the user names as a
+    component, the prefix up to the first such component maps to the same prefix with
+    _CONTAINER_USER. The first component is never taken: with a user name like `app`, /app
+    would be rewritten.
+
+    Args:
+        mountinfo: The container's /proc/self/mountinfo.
+        users: The cluster user names to hide (None, root and _CONTAINER_USER are skipped).
+
+    Returns:
+        Prefix -> replacement.
+    """
+    names = {u for u in users if u and u not in ("root", _CONTAINER_USER)}
+    prefixes: dict[str, str] = {}
+    for field in mountinfo.split():
+        # mountinfo escapes spaces and the like as octal (\040); findmnt shows them decoded.
+        decoded = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), field)
+        for path in {field, decoded}:
+            parts = path.split("/")
+            i = next((i for i in range(2, len(parts)) if parts[i] in names), None)
+            if parts[0] == "" and i is not None:
+                prefixes["/".join(parts[: i + 1])] = "/".join([*parts[:i], _CONTAINER_USER])
+    return prefixes
+
+
+def redact_identity(text: str, host_prefixes: Mapping[str, str], hostname: str | None) -> str:
+    """[CUSTOM] Replace host paths naming the cluster user, and the node name, in terminal text.
 
     The container shows `user` and `sandbox` (see singularity.py: _passwd_file, _identity_args),
     but the mount table (/proc/self/mountinfo, findmnt) lists the host side of each bind, whose
-    path can hold the cluster user name (e.g. .../<user>/harbor_scratch/...). Those host paths
-    are unreachable from the container, so renaming them hides the name and breaks nothing the
-    model could use.
+    path holds the cluster user name (e.g. /fast/<project>/<user>/harbor_scratch/...). Only
+    those exact prefixes are replaced (see host_path_prefixes), not the bare user name, which
+    can be a common word (`app`, `data`) and would rewrite paths and file contents. The host
+    paths are unreachable from the container, so renaming them breaks nothing the model could
+    use.
 
     Args:
         text: Terminal text (a captured pane).
-        user: The cluster user name, or None to leave user names alone.
+        host_prefixes: Host path prefix -> replacement (host_path_prefixes).
         hostname: The node's host name, or None to leave host names alone.
 
     Returns:
-        The text with each whole-word occurrence of the names replaced.
+        The text with each prefix (followed by `/` or the end of the path) and each whole-word
+        occurrence of the host name replaced.
     """
     if not text:
         return text
+    # Longest first, so a longer prefix is replaced before one it contains.
+    for prefix in sorted(host_prefixes, key=len, reverse=True):
+        text = re.sub(rf"{re.escape(prefix)}(?![\w.-])", lambda _m, r=host_prefixes[prefix]: r, text)
     hosts = set()
     if hostname and hostname not in ("localhost", _CONTAINER_HOSTNAME):
         hosts = {hostname, hostname.split(".")[0]}
-    # Longest first, so the full name is replaced before its first label.
     for host in sorted(hosts, key=len, reverse=True):
         text = re.sub(rf"(?<![\w-]){re.escape(host)}(?![\w-])", _CONTAINER_HOSTNAME, text)
-    if user and user not in ("root", _CONTAINER_USER):
-        text = re.sub(rf"(?<![\w.-]){re.escape(user)}(?![\w-])", _CONTAINER_USER, text)
     return text
+
+
+def _owner(path: Path) -> str | None:
+    """[CUSTOM] The name of the user owning path, or None if it is missing or has no name."""
+    try:
+        return Path(path).owner()
+    except (OSError, KeyError):
+        return None
 
 
 class _RedactingTmuxSession(TmuxSession):
     """[CUSTOM] TmuxSession whose captured panes go through redact_identity.
 
     All terminal text Terminus2 shows the model comes from capture_pane. The containers run on
-    this node as this user, so this process's user and host names are the ones to hide.
+    this node as this user, so this process's user and host names are the ones to hide, and
+    so is the owner of the task's directory (its files are bound at /staging/env_files from a
+    task store that can belong to a colleague). The host paths to hide are read once from the
+    container's own mount table, at the first capture (the container is running by then):
+    exactly what the model could see.
     """
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._redact_user = pwd.getpwuid(os.getuid()).pw_name
         self._redact_hostname = socket.gethostname()
+        self._redact_prefixes: dict[str, str] | None = None
+
+    async def _host_path_prefixes(self) -> dict[str, str]:
+        """The container's host path prefixes (host_path_prefixes), read on the first call.
+
+        If the mount table cannot be read, nothing is cached and the next capture tries again.
+        """
+        if self._redact_prefixes is None:
+            result = await self.environment.exec("cat /proc/self/mountinfo")
+            if result.return_code != 0:
+                return {}
+            users = (self._redact_user, _owner(self.environment.environment_dir))
+            self._redact_prefixes = host_path_prefixes(result.stdout or "", users)
+        return self._redact_prefixes
 
     async def capture_pane(self, capture_entire: bool = False) -> str:
         return redact_identity(
-            await super().capture_pane(capture_entire=capture_entire), self._redact_user, self._redact_hostname
+            await super().capture_pane(capture_entire=capture_entire),
+            await self._host_path_prefixes(),
+            self._redact_hostname,
         )
 
 
