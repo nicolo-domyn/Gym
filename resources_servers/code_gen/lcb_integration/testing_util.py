@@ -18,6 +18,7 @@ import json
 import math
 import os
 import platform
+import re
 
 # to run the solution files we're using a timing based approach
 import signal
@@ -306,6 +307,24 @@ def _floats_close(a: float, b: float) -> bool:
     return math.isclose(a, b, rel_tol=FLOAT_TOL, abs_tol=FLOAT_TOL)
 
 
+def _is_number(x) -> bool:
+    return type(x) in (int, float) or (isinstance(x, np.number) and not isinstance(x, np.bool_))
+
+
+def _is_real(x) -> bool:
+    return type(x) is float
+
+
+def _over_time(start: float, timeout: int) -> bool:
+    """The call returned, but after the time limit.
+
+    The limit is a SIGALRM that raises TimeoutException inside the program,
+    so a program with a broad `except` swallows it and keeps running. Its
+    wall time still shows the overrun.
+    """
+    return time.time() - start > timeout
+
+
 def values_match(prediction, expected) -> bool:
     """Compare a call-based return value with the expected JSON value.
 
@@ -326,15 +345,17 @@ def values_match(prediction, expected) -> bool:
             return prediction == expected
         return _floats_close(float(prediction), float(expected))
     if isinstance(expected, (list, tuple)) and isinstance(prediction, (list, tuple)):
-        return len(prediction) == len(expected) and all(
-            values_match(p, e) for p, e in zip(prediction, expected)
-        )
+        return len(prediction) == len(expected) and all(values_match(p, e) for p, e in zip(prediction, expected))
     if isinstance(expected, dict) and isinstance(prediction, dict):
         return prediction.keys() == expected.keys() and all(values_match(prediction[k], expected[k]) for k in expected)
-    try:
-        return bool(prediction == expected)
-    except Exception:
-        return False
+    # Expected values are JSON: anything left is a string or None. Compare only
+    # with the same built-in type, so an object whose __eq__ always returns
+    # True (or a str subclass overriding it) cannot pass.
+    if expected is None:
+        return prediction is None
+    if isinstance(expected, str):
+        return type(prediction) is str and str.__eq__(prediction, expected)
+    return False
 
 
 def convert_line_to_decimals(line: str) -> tuple[bool, list[Decimal]]:
@@ -355,7 +376,14 @@ def get_stripped_lines(val: str):
 CHECKER_MODES = ("exact", "unordered_lines", "unordered_tokens", "custom")
 
 
-def _token_match(pred: str, gt: str, case_insensitive: bool, float_tolerance: bool, float_tol: float | None) -> bool:
+def _token_match(
+    pred: str,
+    gt: str,
+    case_insensitive: bool,
+    float_tolerance: bool,
+    float_tol: float | None,
+    truncated_reals: bool = False,
+) -> bool:
     """One output token against the expected one, for the relaxed comparators below.
 
     Same rules as the line comparison (exact, letter case when the row allows it, decimal
@@ -379,8 +407,14 @@ def _token_match(pred: str, gt: str, case_insensitive: bool, float_tolerance: bo
     if _floats_close(float(dp), float(dg)):
         return True
     if float_tol is not None:
-        return abs(float(dp) - float(dg)) <= float_tol * max(1.0, abs(float(dg)))
-    if not float_tolerance:
+        if abs(float(dp) - float(dg)) <= float_tol * max(1.0, abs(float(dg))):
+            return True
+        # The row stores some reals cut to a few decimals (11.4142 next to
+        # 11.4142135624): a full-precision answer misses float_tol against
+        # those. Accept agreement at their printed precision, from 3 decimals.
+        if not (float_tolerance and truncated_reals and len(gt.partition(".")[2]) >= 3):
+            return False
+    elif not float_tolerance:
         return False
     if "." in gt and not any(c in gt for c in "eE"):
         quantum = Decimal(1).scaleb(-len(gt.split(".", 1)[1]))
@@ -393,6 +427,15 @@ def _token_match(pred: str, gt: str, case_insensitive: bool, float_tolerance: bo
     return False
 
 
+_REAL_TOKEN = re.compile(r"(?<![\d.])-?\d+\.(\d+)(?![\d.eE])")
+
+
+def has_truncated_reals(outputs: list) -> bool:
+    """Expected outputs mix reals with at most 4 and at least 8 decimals."""
+    decimals = [len(m.group(1)) for o in outputs for m in _REAL_TOKEN.finditer(str(o)[:4000])]
+    return bool(decimals) and min(decimals) <= 4 and max(decimals) >= 8
+
+
 def relaxed_stdout_match(
     prediction: str,
     gt_out: str,
@@ -400,6 +443,7 @@ def relaxed_stdout_match(
     token_compare: bool = False,
     float_tolerance: bool = False,
     float_tol: float | None = None,
+    truncated_reals: bool = False,
 ) -> bool:
     """Fallback after the line-by-line comparison rejected an output (row float_tol or the opt-in flags).
 
@@ -416,7 +460,9 @@ def relaxed_stdout_match(
         pairs = [(p.split(), g.split()) for p, g in zip(pred_lines, gt_lines)]
     return all(
         len(pt) == len(gt)
-        and all(_token_match(p, g, case_insensitive, float_tolerance, float_tol) for p, g in zip(pt, gt))
+        and all(
+            _token_match(p, g, case_insensitive, float_tolerance, float_tol, truncated_reals) for p, g in zip(pt, gt)
+        )
         for pt, gt in pairs
     )
 
@@ -459,8 +505,7 @@ def _line_tokens_match(pred_line: str, gt_line: str, case_insensitive: bool) -> 
         return True
     tokens = pred_line.split() + gt_line.split()
     return any(c in tok for tok in tokens for c in ".eE") and all(
-        p == g or (p.is_finite() and g.is_finite() and _floats_close(float(p), float(g)))
-        for p, g in zip(dec_p, dec_g)
+        p == g or (p.is_finite() and g.is_finite() and _floats_close(float(p), float(g))) for p, g in zip(dec_p, dec_g)
     )
 
 
@@ -549,6 +594,15 @@ def grade_call_based(
             prediction = method(*gt_inp)
             total_execution += time.time() - start
             signal.alarm(0)
+            if _over_time(start, timeout):
+                all_results.append(-3)
+                return all_results, {
+                    "error": "time limit exceeded (alarm swallowed)",
+                    "error_code": -3,
+                    "error_message": "Time Limit Exceeded",
+                    "inputs": truncatefn(gt_inp),
+                    "expected": truncatefn(gt_out),
+                }
 
             tmp_result = values_match(prediction, gt_out)
             if not tmp_result and checker in ("unordered_lines", "unordered_tokens"):
@@ -562,7 +616,10 @@ def grade_call_based(
                     tmp_result = json.dumps(prediction) == json.dumps(gt_out)
                 except Exception:
                     pass
-            if not tmp_result:
+            if not tmp_result and _is_real(gt_out) and _is_number(prediction):
+                # Only for real expected values: float() also turned "5" and
+                # True into numbers, and allclose's 1e-5 relative tolerance
+                # accepted integers that differ (1000005 for 1000000).
                 try:
                     tmp_result = bool(np.allclose(float(prediction), float(gt_out)))
                 except Exception:
@@ -623,6 +680,7 @@ def grade_stdio(
     # Built before the candidate code is compiled or run.
     check_fn = compile_checker(checker_code) if checker == "custom" else None
     relaxed = token_compare or float_tolerance or float_tol is not None
+    truncated_reals = float_tol is not None and float_tolerance and has_truncated_reals(all_outputs)
 
     ## runtime doesn't interact well with __name__ == '__main__'
     code = clean_if_name(code)
@@ -653,6 +711,15 @@ def grade_stdio(
                 total_execution_time += time.time() - start
                 # reset the alarm
                 signal.alarm(0)
+                if _over_time(start, timeout):
+                    all_results.append(-3)
+                    return all_results, {
+                        "error": "time limit exceeded (alarm swallowed)",
+                        "error_code": -3,
+                        "error_message": "Time Limit Exceeded",
+                        "inputs": truncatefn(gt_inp),
+                        "expected": truncatefn(gt_out),
+                    }
             except Exception as e:
                 signal.alarm(0)
                 if "timeoutexception" in repr(e).lower():
@@ -706,7 +773,7 @@ def grade_stdio(
 
         if len(stripped_prediction_lines) != len(stripped_gt_out_lines):
             if relaxed and relaxed_stdout_match(
-                prediction, gt_out, case_insensitive, token_compare, float_tolerance, float_tol
+                prediction, gt_out, case_insensitive, token_compare, float_tolerance, float_tol, truncated_reals
             ):
                 all_results.append(True)
                 continue
@@ -764,7 +831,9 @@ def grade_stdio(
             break
         if line_mismatch and not (
             relaxed
-            and relaxed_stdout_match(prediction, gt_out, case_insensitive, token_compare, float_tolerance, float_tol)
+            and relaxed_stdout_match(
+                prediction, gt_out, case_insensitive, token_compare, float_tolerance, float_tol, truncated_reals
+            )
         ):
             all_results.append(-2)
             return all_results, WA_send_args
