@@ -86,11 +86,58 @@ def test_call_based_float_list_and_numpy():
     assert call("import numpy as np\ndef f(x):\n    return np.array([x, 0])", [1], [1, 1]) == [False]
 
 
-def test_call_based_bool_vs_int_unchanged():
-    # Unchanged from before these fixes: Python's 1 == True, so the
-    # fallback rules accept 1 for True.
-    assert call("def f(x):\n    return 1", [1], True) == [True]
+def test_call_based_bool_and_int_are_not_interchangeable():
+    # The np.allclose fallback used to turn True into 1.0.
+    assert call("def f(x):\n    return 1", [1], True) == [False]
+    assert call("def f(x):\n    return True", [1], 1) == [False]
     assert call("def f(x):\n    return False", [1], True) == [False]
+
+
+def test_call_based_numeric_fallback_only_for_reals():
+    # Integers and digit strings no longer pass through np.allclose.
+    assert call("def f(x):\n    return 1000005", [1], 1000000) == [False]
+    assert call("def f(x):\n    return '5'", [1], 5) == [False]
+    assert call("def f(x):\n    return 0.30000000001", [1], 0.3) == [True]
+
+
+def test_call_based_always_equal_object_rejected():
+    code = (
+        "class Eq:\n    def __eq__(self, o):\n        return True\n"
+        "class S(str):\n    def __eq__(self, o):\n        return True\n"
+        "def f(x):\n    return Eq() if x else S('no')"
+    )
+    assert call(code, [1], "yes") == [False]
+    assert call(code, [0], "yes") == [False]
+    assert call("def f(x):\n    return 'yes'", [1], "yes") == [True]
+    assert call("def f(x):\n    return None", [1], None) == [True]
+
+
+def test_swallowed_timeout_is_time_limit_exceeded():
+    # A broad except catches the alarm's TimeoutException; the overrun shows in the wall time.
+    code = (
+        "import time\n"
+        "def f(x):\n"
+        "    end = time.time() + 2.5\n"
+        "    while time.time() < end:\n"
+        "        try:\n"
+        "            time.sleep(0.05)\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "    return x\n"
+    )
+    inp = json.dumps(1)
+    assert grade_call_based(code, [inp], [json.dumps(1)], "f", timeout=1)[0] == [-3]
+    stdio_code = (
+        "import time\n"
+        "end = time.time() + 2.5\n"
+        "while time.time() < end:\n"
+        "    try:\n"
+        "        time.sleep(0.05)\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "print(1)\n"
+    )
+    assert grade_stdio(stdio_code, [""], ["1"], timeout=1)[0] == [-3]
 
 
 def test_call_based_solution_class_and_module_function():
@@ -159,11 +206,24 @@ def test_checker_custom():
     assert grade_stdio(code, ["3"], ["1 2 3"], **kw)[0] == [True]
     assert grade_stdio("print('3 1 1')", ["3"], ["1 2 3"], **kw)[0] == [-2]
     # an output equal to the expected one passes even if the checker is broken or missing
-    assert grade_stdio("print('1 2 3')", ["3"], ["1 2 3"], timeout=5, checker="custom", checker_code="syntax error(")[0] == [True]
+    assert grade_stdio("print('1 2 3')", ["3"], ["1 2 3"], timeout=5, checker="custom", checker_code="syntax error(")[
+        0
+    ] == [True]
     # a checker that raises, loops or returns a truthy non-bool rejects
-    assert grade_stdio(code, ["3"], ["1 2 3"], timeout=5, checker="custom", checker_code="def check(i, o, e):\n    raise ValueError")[0] == [-2]
-    assert grade_stdio(code, ["3"], ["1 2 3"], timeout=5, checker="custom", checker_code="def check(i, o, e):\n    return 1")[0] == [-2]
-    assert grade_stdio(code, ["3"], ["1 2 3"], timeout=1, checker="custom", checker_code="def check(i, o, e):\n    while True:\n        pass")[0] == [-2]
+    assert grade_stdio(
+        code, ["3"], ["1 2 3"], timeout=5, checker="custom", checker_code="def check(i, o, e):\n    raise ValueError"
+    )[0] == [-2]
+    assert grade_stdio(
+        code, ["3"], ["1 2 3"], timeout=5, checker="custom", checker_code="def check(i, o, e):\n    return 1"
+    )[0] == [-2]
+    assert grade_stdio(
+        code,
+        ["3"],
+        ["1 2 3"],
+        timeout=1,
+        checker="custom",
+        checker_code="def check(i, o, e):\n    while True:\n        pass",
+    )[0] == [-2]
 
 
 # ---- relaxed comparators: the row's float_tol (always) and token_compare / float_tolerance (opt-in flags) ----
@@ -186,9 +246,9 @@ def test_token_compare_still_rejects_wrong_or_reordered_tokens():
     assert grade_stdio("print('1 2')", [""], ["1\n2\n3"], timeout=5, token_compare=True)[0] == [-2]
     # letter case only when the row allows it
     assert grade_stdio("print('yes no')", [""], ["YES\nNO"], timeout=5, token_compare=True)[0] == [-2]
-    assert grade_stdio(
-        "print('yes no')", [""], ["YES\nNO"], timeout=5, token_compare=True, case_insensitive=True
-    )[0] == [True]
+    assert grade_stdio("print('yes no')", [""], ["YES\nNO"], timeout=5, token_compare=True, case_insensitive=True)[
+        0
+    ] == [True]
 
 
 def test_token_compare_keeps_error_message_when_rejected():
@@ -216,6 +276,20 @@ def test_float_tolerance(printed, expected, float_tol, ok_off, ok_on):
     on = grade_stdio(code, [""], [expected], timeout=5, float_tolerance=True, float_tol=float_tol)[0]
     assert off == ([True] if ok_off else [-2])
     assert on == ([True] if ok_on else [-2])
+
+
+def test_row_float_tol_accepts_truncated_expected_reals():
+    # Same value stored as 11.4142 in one test and 11.4142135624 in another: with the statement's
+    # 1e-6 no answer passes both. With float_tolerance on, the truncated test accepts agreement at
+    # its printed precision; reals printed with fewer than 3 decimals keep the strict rule.
+    code = "import math\nx = int(input())\nprint(f'{10 + math.sqrt(x):.10f}' if x == 2 else f'{x + 0.54:.10f}')"
+    ins, outs = ["2", "2", "1"], ["11.4142", "11.4142135624", "1.5"]
+    strict = grade_stdio(code, ins[:2], outs[:2], timeout=5, float_tol=1e-6)[0]
+    assert strict == [-2]
+    assert grade_stdio(code, ins[:2], outs[:2], timeout=5, float_tol=1e-6, float_tolerance=True)[0] == [True, True]
+    assert grade_stdio(code, ins, outs, timeout=5, float_tol=1e-6, float_tolerance=True)[0] == [True, True, -2]
+    # without truncated reals in the row, float_tol alone decides
+    assert grade_stdio(code, ["2"], ["11.4142"], timeout=5, float_tol=1e-6, float_tolerance=True)[0] == [-2]
 
 
 def test_float_tolerance_needs_line_layout_without_token_compare():
