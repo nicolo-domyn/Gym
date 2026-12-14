@@ -31,7 +31,12 @@ class FakeRemote:
 
     def remote(self, sample, *args):
         self.payloads.append(json.loads(sample["input_output"]))
-        return self.outcomes.pop(0)
+        outcome = self.outcomes.pop(0)
+
+        async def future():  # Ray futures are awaited directly
+            return outcome
+
+        return future()
 
 
 def make_server(**flags):
@@ -81,7 +86,6 @@ def fake(monkeypatch):
     def install(outcomes):
         f = FakeRemote(outcomes)
         monkeypatch.setattr(app_mod, "check_correctness_remote", f)
-        monkeypatch.setattr(app_mod.ray, "get", lambda x: x)
         return f
 
     return install

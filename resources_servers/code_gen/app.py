@@ -256,9 +256,7 @@ class CompCodingResourcesServer(SimpleResourcesServer):
         return CompCodingVerifyResponse(
             **body.model_dump(),
             reward=(
-                self.config.reasoning_format_penalty
-                if has_violation
-                else (1.0 if all_tests_passed(result) else 0.0)
+                self.config.reasoning_format_penalty if has_violation else (1.0 if all_tests_passed(result) else 0.0)
             ),
             extracted_model_output=model_out,
             extracted_model_code=code,
@@ -272,7 +270,7 @@ class CompCodingResourcesServer(SimpleResourcesServer):
 
 
 def runner_failure_kind(metadata) -> Optional[str]:
-    """"process_died" / "global_timeout" when check_correctness got no result from the test
+    """ "process_died" / "global_timeout" when check_correctness got no result from the test
     process, else None (compile errors, wrong answers and per-test timeouts report normally)."""
     if isinstance(metadata, dict):
         return metadata.get("runner_failure")
