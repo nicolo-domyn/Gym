@@ -23,6 +23,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -32,9 +33,9 @@ from responses_api_agents.harbor_agent.custom_envs.singularity.singularity impor
     _CONTAINER_HOSTNAME,
     _CONTAINER_USER,
     _HOST_PATH_ENV_VARS,
+    _IMAGE_PROBE_CACHE,
     _PROMPT_ENV_VARS,
     _SHELL_PROFILE,
-    _WORKDIR_ENTRY_CACHE,
     SingularityEnvironment,
     _group_file,
     _passwd_file,
@@ -51,6 +52,7 @@ def _exec_env(tmp_path: Path, workdir: str, scratch_workdir: bool, fakeroot: boo
         environment_dir=tmp_path / "environment",
         trial_paths=SimpleNamespace(verifier_dir=trial / "verifier", agent_dir=trial / "agent"),
         _staging_dir=tmp_path / "staging",
+        _identity_dir=tmp_path / "identity",
         _singularity_no_mount=None,
         _scratch_dir=tmp_path / "scratch" / "base" / "singularity_scratch_x",
         _scratch_workdir=scratch_workdir,
@@ -119,7 +121,9 @@ class TestIdentity:
         assert args[args.index("--hostname") + 1] == _CONTAINER_HOSTNAME
         binds = _binds(args)
         for name in ("hosts", "passwd", "group"):
-            assert binds[f"/etc/{name}"] == str(tmp_path / "staging" / name)
+            # Not from the staging directory: mounted writable at /staging, it would let the
+            # agent change them.
+            assert binds[f"/etc/{name}"] == str(tmp_path / "identity" / name)
         assert all(a.endswith(":ro") for i, a in enumerate(args) if i and args[i - 1] == "-B" and "/etc/" in a)
 
     def test_fakeroot_keeps_image_passwd(self, tmp_path: Path) -> None:
@@ -127,6 +131,12 @@ class TestIdentity:
         assert args[args.index("--hostname") + 1] == _CONTAINER_HOSTNAME
         assert "/etc/hosts" in _binds(args)
         assert "/etc/passwd" not in _binds(args) and "/etc/group" not in _binds(args)
+        # Root in the container cannot remount the read-only binds.
+        assert args[args.index("--drop-caps") + 1] == "CAP_SYS_ADMIN"
+
+    def test_no_drop_caps_without_fakeroot(self, tmp_path: Path) -> None:
+        args = SingularityEnvironment._singularity_exec_args(_exec_env(tmp_path, "/app", True))
+        assert "--fakeroot" not in args and "--drop-caps" not in args
 
     def test_isolated_path_adds_no_second_hostname(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """--hostname comes from _singularity_exec_args, shared with the non-isolated path."""
@@ -168,10 +178,16 @@ class TestIdentity:
             raise RuntimeError("not started")
 
         monkeypatch.setattr(singularity.asyncio, "create_subprocess_exec", fake_exec)
-        monkeypatch.setattr(singularity.tempfile, "mkdtemp", lambda prefix: str(tmp_path / "staging"))
-        (tmp_path / "staging").mkdir()
+
+        def mkdtemp(prefix):
+            (tmp_path / prefix).mkdir()
+            return str(tmp_path / prefix)
+
+        monkeypatch.setattr(singularity.tempfile, "mkdtemp", mkdtemp)
         env = SimpleNamespace(
             _fakeroot=False,
+            _image_passwd="www-data:x:33:33::/var/www:/usr/sbin/nologin\n",
+            _image_group="",
             _network_isolation=False,
             _new_scratch_dir=new_scratch_dir,
             _reserve_port=lambda: (SimpleNamespace(close=lambda: None), 1),
@@ -183,6 +199,12 @@ class TestIdentity:
         with pytest.raises(RuntimeError, match="not started"):
             asyncio.run(SingularityEnvironment._start_server(env))
         assert calls == ["new scratch", "args"]
+        # The /etc files are written outside the staging directory (see _identity_args), with the
+        # image's accounts.
+        assert env._identity_dir == tmp_path / "singularity_identity_"
+        assert {p.name for p in env._identity_dir.iterdir()} == {"hosts", "passwd", "group"}
+        assert "www-data" in (env._identity_dir / "passwd").read_text()
+        assert not {"hosts", "passwd", "group"} & {p.name for p in (tmp_path / "singularity_staging_").iterdir()}
 
     def test_passwd_and_group_files(self) -> None:
         passwd = {line.split(":")[0]: line.split(":") for line in _passwd_file(1234, 5678).splitlines()}
@@ -191,6 +213,23 @@ class TestIdentity:
         group = {line.split(":")[0]: line.split(":") for line in _group_file(5678).splitlines()}
         assert group[_CONTAINER_USER][2] == "5678"
         assert group["root"][2] == "0"
+
+    def test_image_accounts_kept_host_entries_dropped(self) -> None:
+        """The image's users and groups stay; the host user's entries Singularity adds do not."""
+        image_passwd = (
+            "root:x:0:0:root:/root:/bin/sh\n"
+            "www-data:x:33:33:www-data:/var/www:/usr/sbin/nologin\n"
+            "user:x:1000:1000::/home/user:/bin/sh\n"
+            "jdoe:x:1234:5678:J Doe:/cluster/home/jdoe:/bin/bash\n"
+        )
+        passwd = _passwd_file(1234, 5678, image_passwd)
+        names = [line.split(":")[0] for line in passwd.splitlines()]
+        assert names == ["nobody", "root", "www-data", _CONTAINER_USER]
+        assert "root:x:0:0:root:/root:/bin/sh" in passwd and "jdoe" not in passwd
+        image_group = "root:x:0:\nwww-data:x:33:\nPROJECT_A:x:42:jdoe\njdoe:x:5678:\n"
+        group = {line.split(":")[0]: line.split(":") for line in _group_file(5678, [42], image_group).splitlines()}
+        assert set(group) == {"root", "nogroup", "www-data", _CONTAINER_USER, "group42"}
+        assert group[_CONTAINER_USER][2] == "5678"
 
     def test_supplementary_groups_get_neutral_names(self) -> None:
         """Every gid of the host user has a name, so `groups` prints no "cannot find name" errors."""
@@ -328,55 +367,84 @@ class TestDockerfileWorkdir:
         assert SingularityEnvironment._resolve_workdir(env) == "/app"
 
 
-class TestScratchWorkdirCheck:
-    """start() fails when --scratch would hide what the image has in its workdir."""
+class TestInspectImage:
+    """What start() reads from the image: its accounts, and whether --scratch hides its workdir."""
 
     @staticmethod
-    def _env(entry, scratch_workdir: bool = True, sif: str = "image.sif") -> SimpleNamespace:
+    def _env(probe, scratch_workdir: bool = True, fakeroot: bool = False) -> SimpleNamespace:
         env = SimpleNamespace(
-            _sif_path=Path(sif),
+            _sif_path=Path("image.sif"),
             _workdir="/app",
             _workdir_on_scratch=scratch_workdir,
+            _fakeroot=fakeroot,
+            _image_passwd="",
+            _image_group="",
             logger=logging.getLogger("test"),
             probes=0,
         )
 
-        async def first_entry() -> str:
+        async def fake_probe():
             env.probes += 1
             await asyncio.sleep(0)
-            if isinstance(entry, Exception):
-                raise entry
-            return entry
+            if isinstance(probe, BaseException):
+                raise probe
+            return probe
 
-        env._first_workdir_entry = first_entry
+        env._probe_image = fake_probe
         return env
 
     @pytest.fixture(autouse=True)
     def _clear_cache(self):
-        _WORKDIR_ENTRY_CACHE.clear()
+        _IMAGE_PROBE_CACHE.clear()
         yield
-        _WORKDIR_ENTRY_CACHE.clear()
+        _IMAGE_PROBE_CACHE.clear()
 
-    def test_empty_workdir_passes_and_is_checked_once(self) -> None:
-        async def run(envs):
-            await asyncio.gather(*(SingularityEnvironment._check_scratch_workdir_empty(e) for e in envs))
-
-        envs = [self._env("") for _ in range(4)]
-        asyncio.run(run(envs))
-        assert sum(e.probes for e in envs) == 1
+    def test_accounts_read_once_per_image(self) -> None:
+        first, second = self._env(("passwd", "group", "")), self._env(("x", "y", ""))
+        for env in (first, second):
+            asyncio.run(SingularityEnvironment._inspect_image(env))
+        assert (first.probes, second.probes) == (1, 0)
+        assert (second._image_passwd, second._image_group) == ("passwd", "group")
 
     def test_image_with_files_in_workdir_fails(self) -> None:
         with pytest.raises(RuntimeError, match=r"/app/.venv.*singularity_scratch_workdir"):
-            asyncio.run(SingularityEnvironment._check_scratch_workdir_empty(self._env("/app/.venv")))
+            asyncio.run(SingularityEnvironment._inspect_image(self._env(("p", "g", "/app/.venv"))))
 
-    def test_not_checked_when_workdir_stays_in_overlay(self) -> None:
-        env = self._env("/app/.venv", scratch_workdir=False)
-        asyncio.run(SingularityEnvironment._check_scratch_workdir_empty(env))
+    def test_files_in_workdir_allowed_when_it_stays_in_overlay(self) -> None:
+        env = self._env(("p", "g", "/app/.venv"), scratch_workdir=False)
+        asyncio.run(SingularityEnvironment._inspect_image(env))
+        assert env._image_passwd == "p"
+
+    def test_nothing_to_read_with_fakeroot_and_workdir_in_overlay(self) -> None:
+        env = self._env(("p", "g", ""), scratch_workdir=False, fakeroot=True)
+        asyncio.run(SingularityEnvironment._inspect_image(env))
         assert env.probes == 0
 
-    def test_failed_check_warns_and_is_retried(self, caplog: pytest.LogCaptureFixture) -> None:
+    def test_failed_probe_warns_and_is_retried(self, caplog: pytest.LogCaptureFixture) -> None:
         env = self._env(RuntimeError("FATAL: image not found"))
         with caplog.at_level(logging.WARNING):
-            asyncio.run(SingularityEnvironment._check_scratch_workdir_empty(env))
-        assert "Could not check" in caplog.text
-        assert not _WORKDIR_ENTRY_CACHE
+            asyncio.run(SingularityEnvironment._inspect_image(env))
+        assert "Could not read" in caplog.text and "FATAL" in caplog.text
+        assert env._image_passwd == "" and not _IMAGE_PROBE_CACHE
+
+    def test_cancelled_probe_leaves_no_cache(self) -> None:
+        """A probe cancelled with its job (e.g. at the /run deadline) does not break later trials."""
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(SingularityEnvironment._inspect_image(self._env(asyncio.CancelledError())))
+        assert not _IMAGE_PROBE_CACHE
+        env = self._env(("passwd", "group", ""))
+        asyncio.run(SingularityEnvironment._inspect_image(env))
+        assert env.probes == 1 and env._image_passwd == "passwd"
+
+    def test_probe_output_parsed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """_probe_image splits the output of its one `singularity exec` into the three parts."""
+        out = f"root:x:0:0::/root:/bin/sh\n{singularity._PROBE_SEPARATOR}\nroot:x:0:\n{singularity._PROBE_SEPARATOR}\n/app/x\n"
+
+        async def fake_exec(*cmd, **kwargs):
+            assert cmd[:2] == ("singularity", "exec") and "image.sif" in cmd
+            return SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(out.encode(), b"")))
+
+        monkeypatch.setattr(singularity.asyncio, "create_subprocess_exec", fake_exec)
+        env = SimpleNamespace(_sif_path=Path("image.sif"), _workdir="/app")
+        result = asyncio.run(SingularityEnvironment._probe_image(env))
+        assert result == ("root:x:0:0::/root:/bin/sh\n", "root:x:0:\n", "/app/x")

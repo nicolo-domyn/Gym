@@ -20,8 +20,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 from harbor.agents.terminus_2.terminus_2 import Terminus2
 from harbor.agents.terminus_2.tmux_session import TmuxSession
+from harbor.llms.base import ContextLengthExceededError
 
 from responses_api_agents.harbor_agent.custom_agents.llms.nemo_gym_llm import NemoGymLLM
 from responses_api_agents.harbor_agent.custom_agents.terminus_2_nemo_gym import (
@@ -218,3 +220,28 @@ def _body(function) -> str:
     if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
         body = body[1:]
     return ast.unparse(ast.Module(body=body, type_ignores=[]))
+
+
+def _query_llm_calls(error: Exception, enable_summarize: bool) -> int:
+    """How many times Terminus2NemoGym._query_llm sends the prompt when every call raises error."""
+    chat = SimpleNamespace(chat=AsyncMock(side_effect=error))
+    agent = SimpleNamespace(_enable_summarize=enable_summarize, logger=MagicMock(), _api_request_times=[])
+    with pytest.raises(type(error)):
+        asyncio.run(Terminus2NemoGym._query_llm(agent, chat, "prompt", (None, None, None)))
+    return chat.chat.await_count
+
+
+def test_query_llm_does_not_retry_a_full_context_without_summarization():
+    """With summarization off, a full context ends the episode after one call, not three."""
+    assert _query_llm_calls(ContextLengthExceededError("full"), enable_summarize=False) == 1
+
+
+def test_query_llm_still_retries_other_errors_and_summarization():
+    """Other errors are retried as in Terminus2, and so is a full context with summarization on
+    (here its handler fails without a session, so the error it raises is retried)."""
+    assert _query_llm_calls(RuntimeError("down"), enable_summarize=False) == 3
+    chat = SimpleNamespace(chat=AsyncMock(side_effect=ContextLengthExceededError("full")))
+    agent = SimpleNamespace(_enable_summarize=True, logger=MagicMock(), _api_request_times=[])
+    with pytest.raises(RuntimeError, match="without session"):
+        asyncio.run(Terminus2NemoGym._query_llm(agent, chat, "prompt", (None, None, None)))
+    assert chat.chat.await_count == 3

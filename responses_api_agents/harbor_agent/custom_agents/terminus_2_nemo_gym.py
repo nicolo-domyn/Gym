@@ -26,9 +26,10 @@ from typing import Any, Literal
 from harbor.agents.terminus_2.terminus_2 import Terminus2
 from harbor.agents.terminus_2.tmux_session import TmuxSession
 from harbor.environments.base import BaseEnvironment
-from harbor.llms.base import BaseLLM
+from harbor.llms.base import BaseLLM, ContextLengthExceededError
 from harbor.models.agent.context import AgentContext
 from harbor.models.trial.paths import EnvironmentPaths
+from tenacity import RetryCallState
 
 from responses_api_agents.harbor_agent.custom_agents.llms.nemo_gym_llm import NemoGymLLM
 from responses_api_agents.harbor_agent.custom_envs.singularity.singularity import (
@@ -147,8 +148,25 @@ class _RedactingTmuxSession(TmuxSession):
         )
 
 
+def _retry_query_llm(retry_state: RetryCallState) -> bool:
+    """[CUSTOM-CONTEXT-FULL] Whether Terminus2NemoGym._query_llm retries a failed call.
+
+    As Terminus2's own retry (every Exception), except ContextLengthExceededError with
+    summarization off: _query_llm then re-raises it, and a retry would send the same prompt,
+    generating up to the rest of the context again for nothing.
+    """
+    error = retry_state.outcome.exception() if retry_state.outcome is not None else None
+    if not isinstance(error, Exception):
+        return False
+    agent = retry_state.args[0]
+    return not (isinstance(error, ContextLengthExceededError) and not agent._enable_summarize)
+
+
 class Terminus2NemoGym(Terminus2):
     """Terminus2 variant that uses a NeMo Gym model server-compatible BaseLLM."""
+
+    # [CUSTOM-CONTEXT-FULL] Terminus2._query_llm (harbor 9dddd797b) with _retry_query_llm.
+    _query_llm = Terminus2._query_llm.retry_with(retry=_retry_query_llm)
 
     @staticmethod
     def name() -> str:
