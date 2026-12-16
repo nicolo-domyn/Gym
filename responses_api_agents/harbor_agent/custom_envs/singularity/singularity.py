@@ -214,6 +214,24 @@ _CONTAINER_HOSTNAME = "sandbox"
 # [CUSTOM] Without --fakeroot, the container's name and $HOME for the host uid (see _passwd_file).
 _CONTAINER_USER = "user"
 _CONTAINER_HOME = f"/home/{_CONTAINER_USER}"
+# [CUSTOM] Last in the container's PATH, with a `python` link, when the image has only python3.
+_PYTHON_LINK_DIR = "/.harbor-bin"
+
+
+def _reset_python_link_command(link_dir: str = _PYTHON_LINK_DIR) -> str:
+    """[CUSTOM] Shell command that puts _PYTHON_LINK_DIR back as the bootstrap left it.
+
+    Args:
+        link_dir: The directory of the link.
+
+    Returns:
+        A command that fails if the directory's old content cannot be removed.
+    """
+    return (
+        f"chmod -R u+rwX {link_dir} 2>/dev/null; rm -rf {link_dir} && test ! -e {link_dir} || exit 1; "
+        "if ! command -v python >/dev/null && command -v python3 >/dev/null; then "
+        f'mkdir {link_dir} && ln -s "$(command -v python3)" {link_dir}/python; fi'
+    )
 
 
 def _container_identity(fakeroot: bool) -> tuple[str, str]:
@@ -936,8 +954,8 @@ class SingularityEnvironment(BaseEnvironment):
             "# [CUSTOM] The images have python3 but no `python`, which some tests run. A link last in\n"
             "# PATH, so that a `python` the agent installs (e.g. in a venv) comes first.\n"
             "if ! command -v python >/dev/null && command -v python3 >/dev/null; then\n"
-            '    mkdir -p /.harbor-bin && ln -sf "$(command -v python3)" /.harbor-bin/python\n'
-            '    export PATH="$PATH:/.harbor-bin"\n'
+            f'    mkdir -p {_PYTHON_LINK_DIR} && ln -sf "$(command -v python3)" {_PYTHON_LINK_DIR}/python\n'
+            f'    export PATH="$PATH:{_PYTHON_LINK_DIR}"\n'
             "fi\n"
             "\n"
             "# [CUSTOM] Fixed shell prompt (user@sandbox) instead of the host user and node: see\n"
@@ -1800,10 +1818,13 @@ class SingularityEnvironment(BaseEnvironment):
           site-packages are not writable without --fakeroot), and Python puts that user site
           before the image's packages and runs its usercustomize.py and .pth files, so a fake
           pytest, a pytest plugin or startup code planted there would decide the result;
+        - _PYTHON_LINK_DIR is in the verifier's PATH: a fake `python` there, or a command the
+          image lacks, would run in the tests that call it;
         - /logs/verifier is a host directory: a reward file left there counts if test.sh
           exits before writing its own.
         Before the tests are copied in:
         - remove /tests, which the task images do not ship (verification fails if it cannot);
+        - recreate _PYTHON_LINK_DIR with only the `python` link (verification fails if it cannot);
         - remove reward and report files from the verifier directory;
         - replace a known test.sh with a hardened copy (_harden_verifier_tests).
         The agent's code and the packages it installed stay importable by the tests.
@@ -1821,6 +1842,10 @@ class SingularityEnvironment(BaseEnvironment):
         if result.return_code != 0:
             error_output = result.stderr or result.stdout or "<no output>"
             raise RuntimeError(f"Could not clear {tests_dir} before verification: {error_output}")
+        result = await self.exec(_reset_python_link_command())
+        if result.return_code != 0:
+            error_output = result.stderr or result.stdout or "<no output>"
+            raise RuntimeError(f"Could not reset {_PYTHON_LINK_DIR} before verification: {error_output}")
         for path in (
             self.trial_paths.reward_text_path,
             self.trial_paths.reward_json_path,
