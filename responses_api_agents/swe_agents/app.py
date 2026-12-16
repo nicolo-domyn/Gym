@@ -2642,7 +2642,11 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
 
     def model_post_init(self, context: Any) -> None:
         run_session_id = f"{int(time.time() * 1000)}_{str(uuid.uuid4())[:8]}"
-        workspace_root = Path(__file__).parent
+        # [CUSTOM] where to save fresh swebench_results_<run> dir is created here every
+        # server start. Defaults to Path(__file__).parent (in-tree) when
+        # SWEBENCH_RESULTS_ROOT is unset.
+        results_root_env = os.environ.get("SWEBENCH_RESULTS_ROOT")
+        workspace_root = Path(results_root_env) if results_root_env else Path(__file__).parent
         self._swe_bench_wrapper_server_config = SWEBenchWrapperServerConfig(
             run_session_id=run_session_id,
             base_results_dir=workspace_root / f"swebench_results_{run_session_id}",
