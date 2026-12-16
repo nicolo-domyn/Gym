@@ -29,6 +29,7 @@ from responses_api_agents.harbor_agent.custom_envs.singularity.singularity impor
     _HARDENED_TEST_RUNNER,
     _PYTEST_RUNNER,
     SingularityEnvironment,
+    _reset_python_link_command,
 )
 
 
@@ -90,6 +91,32 @@ class TestHardenVerifierTests:
             )
             _harden(tmp_path, fakeroot=True)
         assert "singularity_fakeroot is on" in caplog.text
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+@pytest.mark.parametrize("image_has_python", [False, True])
+def test_python_link_is_reset(tmp_path: Path, image_has_python: bool) -> None:
+    """The agent's fake `python` and extra commands go; the link is back only if the image needs it."""
+    image_bin, link_dir = tmp_path / "bin", tmp_path / "harbor-bin"
+    image_bin.mkdir()
+    for tool in ("chmod", "rm", "mkdir", "ln"):
+        (image_bin / tool).symlink_to(shutil.which(tool))
+    for name in ("python3", "python") if image_has_python else ("python3",):
+        (image_bin / name).symlink_to(sys.executable)
+    link_dir.mkdir()
+    for name in ("python", "curl"):
+        (link_dir / name).write_text("#!/bin/sh\necho FAKE\n")
+        (link_dir / name).chmod(0o755)
+    link_dir.chmod(0o555)  # a plain `rm -rf` would fail
+
+    env = {"PATH": f"{image_bin}:{link_dir}"}
+    subprocess.run([shutil.which("bash"), "-c", _reset_python_link_command(str(link_dir))], env=env, check=True)
+
+    if image_has_python:
+        assert not link_dir.exists()
+    else:
+        assert [f.name for f in link_dir.iterdir()] == ["python"]
+        assert os.readlink(link_dir / "python") == str(image_bin / "python3")
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
