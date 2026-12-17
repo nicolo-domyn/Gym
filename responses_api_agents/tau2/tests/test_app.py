@@ -76,6 +76,7 @@ class TestApp:
                 "created": 0,
                 "model": "dummy_model",
                 "object": "chat.completion",
+                "usage": {"completion_tokens": 0, "prompt_tokens": 0, "total_tokens": 0},
             },
         )
 
@@ -96,7 +97,7 @@ class TestApp:
             d["result"].pop("id")
             d["result"].pop("start_time")
             d["result"].pop("timestamp")
-            for m in d["result"]["messages"]:
+            for m in d["result"]["messages"] + (d["result"].get("agent_messages") or []):
                 m.pop("timestamp")
                 m.pop("generation_time_seconds", None)
 
@@ -113,6 +114,116 @@ class TestApp:
             return d
 
         assert _clean(expected_response_dict) == _clean(actual_response_dict)
+
+    def test_run_returns_policy_token_ids(self) -> None:
+        """A multi-turn episode with a tool call keeps the policy token IDs that NeMo RL trains on."""
+        example_jsonl = Path(__file__).parent.parent / "data" / "example.jsonl"
+        with example_jsonl.open() as f:
+            row = json.loads(f.readline())
+
+        config = Tau2Config(
+            host="0.0.0.0",
+            port=8080,
+            entrypoint="",
+            name="",
+            model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
+            user_model_server=ModelServerRef(type="responses_api_models", name="user_model"),
+            max_steps=10,
+        )
+        server = Tau2Agent(config=config, server_client=MagicMock(spec=ServerClient))
+        client = TestClient(server.setup_webserver())
+
+        policy_requests = []
+        policy_turns = [
+            {
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "find_user_id_by_email", "arguments": '{"email": "a@b.com"}'},
+                    }
+                ],
+            },
+            # States the task's communicate_info exactly, so grading needs no judge model.
+            {"content": "<think>found it</think>Your order total is 286422338955.", "tool_calls": []},
+        ]
+
+        async def policy_completion(**kwargs):
+            """Continue from the exact tokens of the last policy turn, like the NeMo RL vLLM server."""
+            policy_requests.append(kwargs)
+            prefix = []
+            for message in reversed(kwargs["messages"]):
+                if "prompt_token_ids" in message:
+                    prefix = message["prompt_token_ids"] + message["generation_token_ids"]
+                    break
+            turn = len(policy_requests)
+            message = {"role": "assistant", **policy_turns[turn - 1]}
+            message["prompt_token_ids"] = prefix + [1000 * turn + 1, 1000 * turn + 2]
+            message["generation_token_ids"] = [1000 * turn + 3, 1000 * turn + 4]
+            message["generation_log_probs"] = [-0.5, -0.25]
+            return {
+                "id": f"chtcmpl-policy-{turn}",
+                "choices": [{"finish_reason": "stop", "index": 0, "message": message}],
+                "created": 0,
+                "model": "policy",
+                "object": "chat.completion",
+                "usage": {
+                    "completion_tokens": 2,
+                    "prompt_tokens": len(message["prompt_token_ids"]),
+                    "total_tokens": 0,
+                },
+            }
+
+        user_replies = iter(["My email is a@b.com, please cancel my order.", "###STOP###"])
+
+        async def user_completion(**kwargs):
+            return {
+                "id": "chtcmpl-user",
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "index": 0,
+                        "message": {"role": "assistant", "content": next(user_replies), "tool_calls": []},
+                    }
+                ],
+                "created": 0,
+                "model": "user",
+                "object": "chat.completion",
+                "usage": {"completion_tokens": 0, "prompt_tokens": 0, "total_tokens": 0},
+            }
+
+        def model_client(base_url, api_key):
+            client = MagicMock()
+            is_policy = "policy_model" in base_url
+            client.create_chat_completion = AsyncMock(side_effect=policy_completion if is_policy else user_completion)
+            return client
+
+        with (
+            patch("responses_api_agents.tau2.app.get_server_url", side_effect=lambda name: f"http://{name}"),
+            patch("tau2.utils.llm_utils.NeMoGymAsyncOpenAI", side_effect=model_client),
+        ):
+            response = client.post("/run", json=row)
+
+        assert response.status_code == 200, response.text
+        assert len(policy_requests) == 2
+
+        # The second policy request sends back the token IDs of the first policy turn.
+        (first_turn,) = [m for m in policy_requests[1]["messages"] if "generation_token_ids" in m]
+        assert first_turn["generation_token_ids"] == [1003, 1004]
+
+        # Every policy turn reaches the response with its token IDs, and the fixed greeting does not.
+        output = response.json()["response"]["output"]
+        trained = [item for item in output if "generation_token_ids" in item]
+        assert [item["type"] for item in trained] == ["function_call", "message"]
+        assert [item["generation_token_ids"] for item in trained] == [[1003, 1004], [2003, 2004]]
+        assert all("generation_token_ids" not in item for item in response.json()["responses_create_params"]["input"])
+
+        # NeMo RL requires each policy turn to extend the tokens of the turn before it.
+        seen = []
+        for item in trained:
+            assert item["prompt_token_ids"][: len(seen)] == seen
+            seen = item["prompt_token_ids"] + item["generation_token_ids"]
 
     async def test_compute_metrics(self) -> None:
         example_rollouts_fpath = Path(__file__).parent.parent / "data" / "example_rollouts.jsonl"

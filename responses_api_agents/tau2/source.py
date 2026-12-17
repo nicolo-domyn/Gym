@@ -24,8 +24,9 @@ from tempfile import TemporaryDirectory
 TAU2_BENCH_REPO_URL_ENV = "NEMO_GYM_TAU2_BENCH_REPO_URL"
 TAU2_BENCH_REF_ENV = "NEMO_GYM_TAU2_BENCH_REF"
 
-DEFAULT_TAU2_BENCH_REPO_URL = "https://github.com/bxyu-nvidia/tau2-bench"
-DEFAULT_TAU2_BENCH_REF = "jk/bxyu-nemo-gym-stable-upstream-main-tau3"
+# Keep the ref equal to the tau2 commit in requirements.txt, so the data matches the code.
+DEFAULT_TAU2_BENCH_REPO_URL = "https://github.com/igeniusai/tau2-bench.git"
+DEFAULT_TAU2_BENCH_REF = "bfc731eccba73a2b703cbdcc2834842d35d9182d"
 
 
 def get_tau2_bench_repo_url() -> str:
