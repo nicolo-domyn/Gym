@@ -1,2 +1,2 @@
 -e nemo-gym[dev] @ ../../
-tau2[knowledge] @ git+https://github.com/bxyu-nvidia/tau2-bench@jk/bxyu-nemo-gym-stable-upstream-main-tau3
+tau2[knowledge] @ git+ssh://git@github.com/igeniusai/tau2-bench.git@bfc731eccba73a2b703cbdcc2834842d35d9182d
