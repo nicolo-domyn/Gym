@@ -487,6 +487,14 @@ class NeMoGymAsyncOpenAI(BaseModel):  # pragma: no cover
         description="Extra headers to include in every request.",
     )
 
+    proxy: Optional[str] = Field(
+        default=None,
+        description=(
+            "HTTP proxy for the requests of this client only, such as an external API that the cluster reaches "
+            "through a forward proxy. The global aiohttp client ignores the proxy environment variables."
+        ),
+    )
+
     async def _request(self, **request_kwargs: Dict) -> ClientResponse:
         request_kwargs = request_kwargs | {
             "headers": self.default_headers
@@ -495,6 +503,8 @@ class NeMoGymAsyncOpenAI(BaseModel):  # pragma: no cover
             },
             "_internal": self.internal,
         }
+        if self.proxy:
+            request_kwargs["proxy"] = self.proxy
         return await self._request_with_retry(**request_kwargs)
 
     async def _request_with_retry(self, **request_kwargs: Dict) -> ClientResponse:
