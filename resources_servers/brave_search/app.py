@@ -25,6 +25,7 @@ import json
 import logging
 import multiprocessing
 import os
+import re
 import subprocess
 import time
 from concurrent.futures import ProcessPoolExecutor
@@ -126,7 +127,10 @@ class BraveSearchResourcesServerConfig(BaseResourcesServerConfig):
     brave_mcp_host: str = "127.0.0.1"
     brave_mcp_port: int = 8766
 
+    # Results per search when the model sets no `count`, and the most it can ask for (Brave's
+    # own limit is 20; more results means a longer context).
     max_results: int = 10
+    max_count: int = 20
     debug: bool = False
 
     # [CUSTOM-BROWSE-FIXES 2026-11-27] User-Agent sent by browse(). httpx's default
@@ -198,8 +202,45 @@ class BraveSearchResourcesServerConfig(BaseResourcesServerConfig):
     verifiers: Dict[str, ResourcesServerRef] = Field(default_factory=dict)
 
 
+# [CUSTOM-SEARCH-PARAMS 2026-12-17] The finer-flows search tool declares every parameter of the
+# Brave MCP server's brave_web_search (formatters/brave_search_tools.py); only `query` used to be
+# read, so the rest were dropped without the model knowing. They are now forwarded when set. Their
+# values are validated by the MCP server, and an invalid one comes back to the model as an
+# "Error: ..." search result (not an outage: see _SEARCH_OUTAGE_RESULT).
+_SEARCH_OPTIONAL_PARAMS = (
+    "country",
+    "search_lang",
+    "ui_lang",
+    "offset",
+    "safesearch",
+    "freshness",
+    "text_decorations",
+    "spellcheck",
+    "result_filter",
+    "goggles",
+    "units",
+    "extra_snippets",
+    "summary",
+)
+
+
 class BaseSearchQueryRequest(BaseModel):
     query: str
+    # Capped at the config's max_count; max_results when unset.
+    count: Optional[int] = None
+    country: Optional[Any] = None
+    search_lang: Optional[Any] = None
+    ui_lang: Optional[Any] = None
+    offset: Optional[Any] = None
+    safesearch: Optional[Any] = None
+    freshness: Optional[Any] = None
+    text_decorations: Optional[Any] = None
+    spellcheck: Optional[Any] = None
+    result_filter: Optional[Any] = None
+    goggles: Optional[Any] = None
+    units: Optional[Any] = None
+    extra_snippets: Optional[Any] = None
+    summary: Optional[Any] = None
 
 
 class BaseGetPageContentRequest(BaseModel):
@@ -495,6 +536,23 @@ def _extract_page_text(
     if content_type.startswith(("text/plain", "text/markdown")):
         return text.strip() or None
     return trafilatura.extract(text)
+
+
+# [CUSTOM-BROWSE-TRUNCATE 2026-12-17] The browse tool's description promises pages "truncated to
+# 10,000 words". The check counted words but the cut kept 5,000 characters from each end, so a
+# 10,001-word page lost ~80% of its text while a 9,999-word one (~60k characters) was kept whole.
+# The cut is now in words too: the first and last 5,000, with their original whitespace.
+_BROWSE_MAX_WORDS = 10000
+_WORD_RE = re.compile(r"\S+")
+
+
+def _truncate_words(text: str, max_words: int = _BROWSE_MAX_WORDS) -> str:
+    """text if it has at most max_words words, else its first and last max_words // 2 words joined by "..."."""
+    words = list(_WORD_RE.finditer(text))
+    if len(words) <= max_words:
+        return text
+    half = max_words // 2
+    return text[: words[half - 1].end()] + "..." + text[words[-half].start() :]
 
 
 # Extra wait, on top of browse_extract_timeout_sec, before the workers of a retired extraction
@@ -804,10 +862,22 @@ class BraveSearchResourcesServer(SimpleResourcesServer):
             self._mcp_exit_stack = None
             self._mcp_session = None
 
+    def _search_tool_arguments(self, body: BaseSearchQueryRequest) -> Dict[str, Any]:
+        count = self.config.max_results if body.count is None else max(1, min(body.count, self.config.max_count))
+        arguments: Dict[str, Any] = {"query": body.query, "count": count}
+        for name in _SEARCH_OPTIONAL_PARAMS:
+            value = getattr(body, name)
+            if value is not None:
+                arguments[name] = value
+        # The MCP server returns "No web results found" as an error whenever there are no web
+        # results, so a filter without "web" (e.g. ["news"]) always failed (checked on v2.2.0).
+        result_filter = arguments.get("result_filter")
+        if isinstance(result_filter, list) and "web" not in result_filter:
+            arguments["result_filter"] = [*result_filter, "web"]
+        return arguments
+
     async def _call_search_tool(self, body: BaseSearchQueryRequest):
-        return await self._mcp_session.call_tool(
-            "brave_web_search", {"query": body.query, "count": self.config.max_results}
-        )
+        return await self._mcp_session.call_tool("brave_web_search", self._search_tool_arguments(body))
 
     async def search(self, body: BaseSearchQueryRequest) -> BaseGetSearchQueryResponse:
         try:
@@ -945,9 +1015,7 @@ class BraveSearchResourcesServer(SimpleResourcesServer):
                 return BaseGetPageContentResponse(page_content="Error: could not extract the page text")
             if not text:
                 return BaseGetPageContentResponse(page_content="No text found")
-            if len(text.split()) > 10000:
-                text = text[:5000] + "..." + text[-5000:]
-            return BaseGetPageContentResponse(page_content=text)
+            return BaseGetPageContentResponse(page_content=_truncate_words(text))
         except _BlockedURLError as e:
             return BaseGetPageContentResponse(page_content=f"Error: URL not allowed: {e}")
         except httpx.TimeoutException:

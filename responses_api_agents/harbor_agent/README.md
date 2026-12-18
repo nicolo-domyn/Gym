@@ -60,7 +60,7 @@ Common `harbor_environment_kwargs` for this environment:
 - `singularity_no_mount`: override/suppress selected Singularity default mounts.
 - `workdir`: override container working directory.
 - `singularity_scratch_dir`: host directory under which each container gets a fresh
-  scratch directory for its `/tmp` and `$HOME` (default: `$TMPDIR` or `/tmp`), removed
+  scratch directory for its `/tmp`, `$HOME` and `/tests` (default: `$TMPDIR` or `/tmp`), removed
   when the container stops. Created if missing. The config uses one subdirectory per
   `$SLURM_JOB_ID`: a killed job never stops its containers, and its directories can then be
   removed by job id.
@@ -552,6 +552,13 @@ contribution while tracking their rate in metrics.
   and are usable for training.
 - **Context length exceeded on a later turn** (listed above): same behavior — completed
   turns are preserved.
+
+**The agent can kill the exec server.** The agent runs as the same user and in the same PID
+namespace as the server that executes its commands, so `kill -9 -1`, `pkill -u <user>` or a
+kill of the server's pid ends it (hiding the process name only stops `pkill -f`). The container
+and the trial end after the agent ran, so the sample is not masked and scores 0: a penalty the
+policy caused. Stopping it would need the server to run as another user, which Leonardo cannot
+do (no fakeroot).
 
 ### On-policy corrections for multi-turn training
 

@@ -179,7 +179,25 @@ def _score_codeio(answer: str, entry: Dict[str, Any]) -> float:
     return reasoning_gym.get_score_answer_fn("codeio")(answer=_answer_lines(answer), entry=entry)
 
 
+# [CUSTOM-REASONING-GYM-SCORING 2026-12-17] arc_agi and rearc compare the parsed grid, a tuple of
+# tuples, with metadata["output"], which is a list of lists once the row has been through JSON, so
+# no answer could match: every exact grid scored 0.05, i.e. reward 0 (281 of 14,930 ReasoningGym rows
+# in all-staged-v3.1). The oracle grid is turned back into tuples before calling the library.
+def _as_tuples(value: Any) -> Any:
+    return tuple(_as_tuples(item) for item in value) if isinstance(value, (list, tuple)) else value
+
+
+def _score_arc_grid(task_name: str) -> Any:
+    def score(answer: str, entry: Dict[str, Any]) -> float:
+        metadata = {**entry["metadata"], "output": _as_tuples(entry["metadata"]["output"])}
+        return reasoning_gym.get_score_answer_fn(task_name)(answer=answer, entry={**entry, "metadata": metadata})
+
+    return score
+
+
 _SCORER_OVERRIDES = {
+    "arc_agi": _score_arc_grid("arc_agi"),
+    "rearc": _score_arc_grid("rearc"),
     "game_of_life_halting": _score_game_of_life_halting,
     "gsm_symbolic": _score_gsm_symbolic,
     "futoshiki": _score_futoshiki,
