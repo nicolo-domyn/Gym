@@ -114,12 +114,15 @@ class BraveSearchResourcesServerConfig(BaseResourcesServerConfig):
     # it hangs against a blocked network) -- --offline forces cache-only resolution,
     # required on air-gapped compute nodes. scripts/presync_baremetal_extras.sbatch
     # warms that cache from a network-enabled node beforehand.
+    # Pinned: adding `web` to `result_filter` and returning validation errors as text were
+    # checked on v2.2.0 only. The cache warm-up must fetch the same version, or --offline
+    # cannot resolve it.
     brave_mcp_command: List[str] = Field(
         default_factory=lambda: [
             "npx",
             "--offline",
             "-y",
-            "@brave/brave-search-mcp-server",
+            "@brave/brave-search-mcp-server@2.2.0",
             "--transport",
             "http",
         ]
@@ -542,6 +545,9 @@ def _extract_page_text(
 # 10,000 words". The check counted words but the cut kept 5,000 characters from each end, so a
 # 10,001-word page lost ~80% of its text while a 9,999-word one (~60k characters) was kept whole.
 # The cut is now in words too: the first and last 5,000, with their original whitespace.
+# Context cost: a truncated page is ~60k characters (~15k tokens), against 10k characters before,
+# and simple_agent does not cap tool output. To lower it, change this value and the tool
+# description in finer-flows together, so they keep matching.
 _BROWSE_MAX_WORDS = 10000
 _WORD_RE = re.compile(r"\S+")
 

@@ -85,7 +85,7 @@ class TestApp:
 
         server._mcp_session.call_tool.assert_called_once_with(
             "brave_web_search",
-            {"query": "q", "count": 5, "freshness": "pw", "result_filter": ["news"], "spellcheck": False},
+            {"query": "q", "count": 5, "freshness": "pw", "result_filter": ["news", "web"], "spellcheck": False},
         )
 
     @pytest.mark.parametrize("count, sent", [(100, 20), (0, 1), (-3, 1)])

@@ -55,7 +55,11 @@ with Qwen3-32B so samples are not easily answerable without external search assi
   Every request then goes through the proxy, `NO_PROXY` included, and hostnames are left to it,
   which also covers DNS rebinding and does not depend on DNS on the node. Without a proxy, hosts
   are resolved and checked locally, which does not cover DNS rebinding. Brave's MCP server has no
-  page-fetch tool of its own. Pages over 10,000 words keep their first and last 5,000 words.
+  page-fetch tool of its own. Pages over 10,000 words keep their first and last 5,000 words,
+  as the tool description says. A truncated page is about 60k characters (~15k tokens) and
+  `simple_agent` does not cap tool output, so a few long pages can fill the context. To lower
+  the limit, change `_BROWSE_MAX_WORDS` in `app.py` and the tool description in finer-flows
+  together.
 
 ### Verifier
 Extracts the MCQ option from the last balanced `\boxed{...}` of the last assistant message,
@@ -83,8 +87,9 @@ The resources server config (`configs/brave_search.yaml`) reads it via
 `ns_tools`'s own `oc.env` precedent elsewhere in this fork).
 
 By default, this server spawns the Brave MCP server itself as a local subprocess
-(`npx -y @brave/brave-search-mcp-server --transport http`) and connects to it over
-streamable-HTTP. `npx` and network access to fetch the package are required wherever the
+(`npx -y @brave/brave-search-mcp-server@2.2.0 --transport http`) and connects to it over
+streamable-HTTP. The version is pinned because the `result_filter` and error handling were
+checked on 2.2.0; warm the npm cache with the same version. `npx` and network access to fetch the package are required wherever the
 resources server process runs.
 
 ### Outbound internet access
