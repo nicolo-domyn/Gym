@@ -29,6 +29,7 @@ from responses_api_agents.harbor_agent.custom_envs.singularity.singularity impor
     _HARDENED_TEST_RUNNER,
     _PYTEST_RUNNER,
     SingularityEnvironment,
+    _clear_tests_dir_command,
     _reset_python_link_command,
 )
 
@@ -117,6 +118,28 @@ def test_python_link_is_reset(tmp_path: Path, image_has_python: bool) -> None:
     else:
         assert [f.name for f in link_dir.iterdir()] == ["python"]
         assert os.readlink(link_dir / "python") == str(image_bin / "python3")
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+def test_tests_dir_is_emptied_not_removed(tmp_path: Path) -> None:
+    """/tests is a --scratch mount: the agent's files go, read-only ones and dotfiles too, the directory stays."""
+    tests = tmp_path / "tests"
+    (tests / "sub").mkdir(parents=True)
+    for path in (tests / "conftest.py", tests / ".hidden", tests / "sub" / "test_x.py"):
+        path.write_text("x")
+    (tests / "sub").chmod(0o555)
+    tests.chmod(0o555)
+
+    subprocess.run([shutil.which("bash"), "-c", _clear_tests_dir_command(str(tests))], check=True)
+
+    assert tests.is_dir() and not any(tests.iterdir())
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+def test_clearing_fails_when_tests_dir_is_not_a_directory(tmp_path: Path) -> None:
+    (tmp_path / "tests").write_text("not a directory")
+    result = subprocess.run([shutil.which("bash"), "-c", _clear_tests_dir_command(str(tmp_path / "tests"))])
+    assert result.returncode != 0
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")

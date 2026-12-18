@@ -322,6 +322,12 @@ def _failed_test_requirement(verifier_stdout: str) -> Optional[str]:
     [CUSTOM-HARBOR-MASK-INFRA 2026-12-10] Only the runner's own lines count: the failure line
     must name the package of the "Installing:" line before it, and only the part of the output
     before pytest starts is read, so nothing the agent's code prints during the tests matches.
+
+    [CUSTOM-HARBOR-MASK-INFRA 2026-12-17] A stdlib module name (e.g., `json`) always fails to
+    install but the module is there, so the result is real and is not masked.
+    The hardened runner checks this with the image's own Python and prints no
+    warning for it; this covers tasks still run by the original runner. It uses Gym's Python, so
+    a module removed from a newer image Python (e.g. `cgi` in 3.13) is still taken as present.
     """
     installing = None
     for line in verifier_stdout.splitlines():
@@ -330,7 +336,8 @@ def _failed_test_requirement(verifier_stdout: str) -> Optional[str]:
         if line.startswith(_INSTALLING_PREFIX):
             installing = line[len(_INSTALLING_PREFIX) :]
         elif installing and line == _INSTALL_FAILED_PREFIX + installing:
-            return installing
+            if installing.strip() not in sys.stdlib_module_names:
+                return installing
     return None
 
 

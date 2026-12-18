@@ -108,7 +108,17 @@ if [ -f /tests/test_requirements.txt ]; then
         # Skip empty lines and comments
         [[ -z "$package" || "$package" =~ ^# ]] && continue
         echo "  Installing: $package"
-        HOME="$VERIFIER_HOME" pip install --break-system-packages "$package" || echo "Warning: Failed to install $package"
+        if ! HOME="$VERIFIER_HOME" pip install --break-system-packages "$package"; then
+            # [harbor_agent] A line naming a module the image's Python already has (a stdlib
+            # module such as json, which pip cannot install) is not a missing requirement: the
+            # warning would mask a real result. -I: only the stdlib and the image's packages.
+            if [[ "$package" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && python3 -I -c \
+                'import importlib.util, sys; sys.exit(importlib.util.find_spec(sys.argv[1]) is None)' "$package"; then
+                echo "Note: $package is already available, not installed"
+            else
+                echo "Warning: Failed to install $package"
+            fi
+        fi
     done < /tests/test_requirements.txt
     echo "Test dependencies installed."
 fi
@@ -231,6 +241,26 @@ def _reset_python_link_command(link_dir: str = _PYTHON_LINK_DIR) -> str:
         f"chmod -R u+rwX {link_dir} 2>/dev/null; rm -rf {link_dir} && test ! -e {link_dir} || exit 1; "
         "if ! command -v python >/dev/null && command -v python3 >/dev/null; then "
         f'mkdir {link_dir} && ln -s "$(command -v python3)" {link_dir}/python; fi'
+    )
+
+
+def _clear_tests_dir_command(tests_dir: str) -> str:
+    """[CUSTOM] Shell command that empties tests_dir, the agent's files included.
+
+    tests_dir is a --scratch mount (see _singularity_exec_args), so it cannot be removed, only
+    emptied. The agent runs as the same user, so it can make the deletion fail: with
+    `chmod 555 /tests`, a planted conftest.py would stay while cp still overwrites the test files
+    it pre-created. Permissions are restored first.
+
+    Args:
+        tests_dir: The directory to empty.
+
+    Returns:
+        A command that fails if anything is left in the directory, or if it is not a directory.
+    """
+    return (
+        f"chmod -R u+rwX {tests_dir} 2>/dev/null; "
+        f'find {tests_dir} -mindepth 1 -delete && test -d {tests_dir} && test -z "$(ls -A {tests_dir})"'
     )
 
 
@@ -1281,7 +1311,19 @@ class SingularityEnvironment(BaseEnvironment):
         # the container $HOME is _container_home (see _identity_args); --scratch puts an empty
         # directory over that path, the host home is never mounted.
         assert self._scratch_dir is not None, "call _new_scratch_dir first"
-        scratch_args = ["-W", str(self._scratch_dir), "--scratch", "/tmp", "--scratch", self._container_home]
+        # [CUSTOM] /tests too: the verifier copies the task's tests there and test.sh pip-installs
+        # next to them, which filled the overlay. Its contents are removed before verification
+        # (_prepare_verifier_upload), so the agent can't leave files there either.
+        scratch_args = [
+            "-W",
+            str(self._scratch_dir),
+            "--scratch",
+            "/tmp",
+            "--scratch",
+            self._container_home,
+            "--scratch",
+            str(EnvironmentPaths.tests_dir),
+        ]
         # [CUSTOM] singularity_scratch_workdir: the workdir out of the 64 MiB overlay as well.
         if self._workdir_on_scratch:
             scratch_args += ["--scratch", self._workdir]
@@ -1808,7 +1850,8 @@ class SingularityEnvironment(BaseEnvironment):
         """[CUSTOM] Keep files the agent wrote from deciding the verifier's result.
 
         The agent can write anywhere the verifier later reads:
-        - / is writable in the overlay: it can create /tests (e.g. a conftest.py), or a
+        - / is writable in the overlay and /tests is a --scratch directory: it can put a
+          conftest.py in /tests, or create a
           /pytest.ini, which pytest finds because it looks for its configuration in /tests
           and the directories above it. With one, / becomes the rootdir and a /conftest.py
           is loaded too (with pytest < 8, even without a configuration file);
@@ -1823,7 +1866,8 @@ class SingularityEnvironment(BaseEnvironment):
         - /logs/verifier is a host directory: a reward file left there counts if test.sh
           exits before writing its own.
         Before the tests are copied in:
-        - remove /tests, which the task images do not ship (verification fails if it cannot);
+        - empty /tests, a --scratch directory the task images do not ship (verification fails
+          if it cannot);
         - recreate _PYTHON_LINK_DIR with only the `python` link (verification fails if it cannot);
         - remove reward and report files from the verifier directory;
         - replace a known test.sh with a hardened copy (_harden_verifier_tests).
@@ -1832,13 +1876,9 @@ class SingularityEnvironment(BaseEnvironment):
         A process the agent left running can still act during verification (e.g. recreate
         files after these checks): only killing the agent's processes would stop it.
         """
-        # The agent runs as the same user, so it can make rm fail: with `chmod 555 /tests`, a
-        # planted conftest.py stays while cp still overwrites the test files it pre-created.
-        # Permissions are restored first, and a /tests that is still there aborts verification.
+        # A /tests that is not empty afterwards aborts verification (see _clear_tests_dir_command).
         tests_dir = EnvironmentPaths.tests_dir
-        result = await self.exec(
-            f"chmod -R u+rwX {tests_dir} 2>/dev/null; rm -rf {tests_dir} && test ! -e {tests_dir}"
-        )
+        result = await self.exec(_clear_tests_dir_command(str(tests_dir)))
         if result.return_code != 0:
             error_output = result.stderr or result.stdout or "<no output>"
             raise RuntimeError(f"Could not clear {tests_dir} before verification: {error_output}")

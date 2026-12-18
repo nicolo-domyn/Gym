@@ -566,6 +566,20 @@ class TestScoring:
             assert result.reward == reward, answer
 
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("task_name", ["arc_agi", "rearc"])
+    async def test_arc_grid_from_json_is_correct(self, task_name) -> None:
+        """[2026-12-17] The oracle grid comes back from JSONL as lists; the library compares tuples."""
+        entry = json.loads(json.dumps(self._entry(task_name)))
+        rows = entry["answer"].splitlines()
+        wrong_cell = "1" if rows[0][0] != "1" else "2"
+        wrong = "\n".join([wrong_cell + rows[0][1:], *rows[1:]])
+        for answer, reward in ((entry["answer"], 1.0), (wrong, 0.0)):
+            result, _ = await self._verify(
+                self._server(), task_name, [_message(f"<answer>{answer}</answer>")], entry
+            )
+            assert result.reward == reward, answer
+
 class TestProxyTimeoutConfig:
     """[CUSTOM-REASONING-GYM-TIMEOUT 2026-11-27]"""
 
