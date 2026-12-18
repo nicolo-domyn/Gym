@@ -227,6 +227,35 @@ _SEARCH_OPTIONAL_PARAMS = (
 )
 
 
+def _normalize_result_filter(value: Any) -> Optional[List[str]]:
+    """result_filter as the list of strings the MCP server requires (z.array), or None to drop it.
+
+    The tool parser turns an array parameter into a list only when its text is a JSON array:
+    `web` or `web, news` stay strings, and some calls pass an object such as {"web": true}. Sent
+    as is they fail MCP validation ("expected array"), while before the parameters were
+    forwarded those calls searched normally. A string becomes its JSON value or its
+    comma-separated items, an object the keys whose value is true; anything else is dropped,
+    leaving the server's default filter.
+    """
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, (list, dict)):
+            value = parsed
+        elif isinstance(parsed, str):
+            value = [parsed]
+        else:
+            value = value.split(",")
+    if isinstance(value, dict):
+        value = [key for key, enabled in value.items() if enabled]
+    if not isinstance(value, list):
+        return None
+    items = [item.strip(" \t\n[]'\"") for item in value if isinstance(item, str)]
+    return [item for item in items if item] or None
+
+
 class BaseSearchQueryRequest(BaseModel):
     query: str
     # Capped at the config's max_count; max_results when unset.
@@ -548,17 +577,27 @@ def _extract_page_text(
 # Context cost: a truncated page is ~60k characters (~15k tokens), against 10k characters before,
 # and simple_agent does not cap tool output. To lower it, change this value and the tool
 # description in finer-flows together, so they keep matching.
+# Each kept end is also capped in characters: text with few spaces (CJK, minified JS, base64,
+# tables) has few "words", so the word limit alone does not bound it. 30,000 per end is about
+# what 5,000 words of ordinary prose take, so prose is cut by the word limit as before.
 _BROWSE_MAX_WORDS = 10000
+_BROWSE_MAX_CHARS = 60000
 _WORD_RE = re.compile(r"\S+")
 
 
-def _truncate_words(text: str, max_words: int = _BROWSE_MAX_WORDS) -> str:
-    """text if it has at most max_words words, else its first and last max_words // 2 words joined by "..."."""
+def _truncate_words(text: str, max_words: int = _BROWSE_MAX_WORDS, max_chars: int = _BROWSE_MAX_CHARS) -> str:
+    """text if within both limits, else its first and last max_words // 2 words, each end capped at
+    max_chars // 2 characters, joined by "..."."""
     words = list(_WORD_RE.finditer(text))
-    if len(words) <= max_words:
+    if len(words) > max_words:
+        half = max_words // 2
+        head, tail = text[: words[half - 1].end()], text[words[-half].start() :]
+    elif len(text) > max_chars:
+        head = tail = text
+    else:
         return text
-    half = max_words // 2
-    return text[: words[half - 1].end()] + "..." + text[words[-half].start() :]
+    half_chars = max_chars // 2
+    return head[:half_chars] + "..." + tail[-half_chars:]
 
 
 # Extra wait, on top of browse_extract_timeout_sec, before the workers of a retired extraction
@@ -875,11 +914,12 @@ class BraveSearchResourcesServer(SimpleResourcesServer):
             value = getattr(body, name)
             if value is not None:
                 arguments[name] = value
-        # The MCP server returns "No web results found" as an error whenever there are no web
-        # results, so a filter without "web" (e.g. ["news"]) always failed (checked on v2.2.0).
-        result_filter = arguments.get("result_filter")
-        if isinstance(result_filter, list) and "web" not in result_filter:
-            arguments["result_filter"] = [*result_filter, "web"]
+        if "result_filter" in arguments:
+            result_filter = _normalize_result_filter(arguments.pop("result_filter"))
+            # The MCP server returns "No web results found" as an error whenever there are no web
+            # results, so a filter without "web" (e.g. ["news"]) always failed (checked on v2.2.0).
+            if result_filter is not None:
+                arguments["result_filter"] = result_filter if "web" in result_filter else [*result_filter, "web"]
         return arguments
 
     async def _call_search_tool(self, body: BaseSearchQueryRequest):

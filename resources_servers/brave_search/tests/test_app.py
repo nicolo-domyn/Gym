@@ -103,6 +103,34 @@ class TestApp:
 
         assert arguments["result_filter"] == ["news", "web"]
 
+    @pytest.mark.parametrize(
+        "value, sent",
+        [
+            ("web", ["web"]),
+            ("news, web", ["news", "web"]),
+            ('["news"]', ["news", "web"]),
+            ('"news"', ["news", "web"]),
+            ("[news, videos]", ["news", "videos", "web"]),
+            ({"web": True, "news": False}, ["web"]),
+            ({"news": "true"}, ["news", "web"]),
+            (["web", 3], ["web"]),
+        ],
+    )
+    def test_search_result_filter_not_a_list_is_normalized(self, value, sent) -> None:
+        server = BraveSearchResourcesServer(config=self._config(), server_client=MagicMock(spec=ServerClient))
+
+        arguments = server._search_tool_arguments(BaseSearchQueryRequest(query="q", result_filter=value))
+
+        assert arguments["result_filter"] == sent
+
+    @pytest.mark.parametrize("value", [3, True, "", " , ", {"web": False}, [], [3]])
+    def test_search_result_filter_unusable_is_dropped(self, value) -> None:
+        server = BraveSearchResourcesServer(config=self._config(), server_client=MagicMock(spec=ServerClient))
+
+        arguments = server._search_tool_arguments(BaseSearchQueryRequest(query="q", result_filter=value))
+
+        assert "result_filter" not in arguments
+
     def test_search_request_ignores_unknown_parameters(self) -> None:
         server = BraveSearchResourcesServer(config=self._config(), server_client=MagicMock(spec=ServerClient))
 
@@ -120,6 +148,20 @@ class TestApp:
         truncated = _truncate_words(text, max_words=4)
 
         assert truncated == "w0 w1...w9\nend"
+
+    def test_truncate_words_caps_ends_in_characters(self) -> None:
+        text = "a" * 30 + " " + "b" * 30 + " " + "c" * 30
+
+        truncated = _truncate_words(text, max_words=2, max_chars=20)
+
+        assert truncated == "a" * 10 + "..." + "c" * 10
+
+    def test_truncate_words_caps_text_with_few_words(self) -> None:
+        text = "x" * 50 + "y" * 50
+
+        truncated = _truncate_words(text, max_words=10, max_chars=20)
+
+        assert truncated == "x" * 10 + "..." + "y" * 10
 
     async def test_search_mcp_error(self) -> None:
         server = BraveSearchResourcesServer(config=self._config(), server_client=MagicMock(spec=ServerClient))

@@ -36,7 +36,10 @@ with Qwen3-32B so samples are not easily answerable without external search assi
   are ignored. The MCP server validates the values, and an invalid one comes back to the model
   as an `Error: ...` result. Without `count`, `max_results` (default 10) results are returned;
   `count` is capped at `max_count` (default 20, Brave's own limit), and `web` is added to a
-  `result_filter` without it (the MCP server answers "No web results found" otherwise). `extra_snippets` needs a
+  `result_filter` without it (the MCP server answers "No web results found" otherwise). A
+  `result_filter` that is not a list (`web`, `news, web`, `{"web": true}`, as the tool parser
+  leaves it when the text is not a JSON array) is turned into one; an unusable value is dropped
+  and the server's default filter applies. `extra_snippets` needs a
   Brave plan that includes it, and `summary` only adds a summarizer key, with no tool here to
   use it.
 - **browse**: Fetches a URL (with `browse_user_agent`, retried once with
@@ -56,10 +59,11 @@ with Qwen3-32B so samples are not easily answerable without external search assi
   which also covers DNS rebinding and does not depend on DNS on the node. Without a proxy, hosts
   are resolved and checked locally, which does not cover DNS rebinding. Brave's MCP server has no
   page-fetch tool of its own. Pages over 10,000 words keep their first and last 5,000 words,
-  as the tool description says. A truncated page is about 60k characters (~15k tokens) and
-  `simple_agent` does not cap tool output, so a few long pages can fill the context. To lower
-  the limit, change `_BROWSE_MAX_WORDS` in `app.py` and the tool description in finer-flows
-  together.
+  as the tool description says, and each kept end is capped at 30,000 characters
+  (`_BROWSE_MAX_CHARS`), so text with few spaces (CJK, minified code, base64) is bounded too.
+  A truncated page is at most about 60k characters (~15k tokens) and `simple_agent` does not
+  cap tool output, so a few long pages can fill the context. To lower the limit, change
+  `_BROWSE_MAX_WORDS` in `app.py` and the tool description in finer-flows together.
 
 ### Verifier
 Extracts the MCQ option from the last balanced `\boxed{...}` of the last assistant message,
