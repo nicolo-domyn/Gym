@@ -12,6 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from unittest.mock import AsyncMock, MagicMock, patch
+
 import pytest
 from pydantic import ValidationError
 
@@ -21,6 +23,18 @@ from nemo_gym.openai_utils import NeMoGymAsyncOpenAI, NeMoGymResponseCreateParam
 class TestOpenAIUtils:
     async def test_NeMoGymAsyncOpenAI(self) -> None:
         NeMoGymAsyncOpenAI(api_key="abc", base_url="https://api.openai.com/v1")
+
+    async def test_NeMoGymAsyncOpenAI_sends_proxy_only_when_set(self) -> None:
+        response = MagicMock(status=200)
+        with patch("nemo_gym.openai_utils.request", AsyncMock(return_value=response)) as request:
+            await NeMoGymAsyncOpenAI(api_key="abc", base_url="https://x/v1")._request(method="GET", url="https://x")
+            await NeMoGymAsyncOpenAI(api_key="abc", base_url="https://x/v1", proxy="http://proxy:3128")._request(
+                method="GET", url="https://x"
+            )
+
+        without_proxy, with_proxy = (call.kwargs for call in request.await_args_list)
+        assert "proxy" not in without_proxy
+        assert with_proxy["proxy"] == "http://proxy:3128"
 
 
 class TestNeMoGymResponseCreateParamsNonStreaming:
