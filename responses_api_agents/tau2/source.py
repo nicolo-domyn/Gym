@@ -26,7 +26,7 @@ TAU2_BENCH_REF_ENV = "NEMO_GYM_TAU2_BENCH_REF"
 
 # Keep the ref equal to the tau2 commit in requirements.txt, so the data matches the code.
 DEFAULT_TAU2_BENCH_REPO_URL = "git@github.com:igeniusai/tau2-bench.git"
-DEFAULT_TAU2_BENCH_REF = "bfc731eccba73a2b703cbdcc2834842d35d9182d"
+DEFAULT_TAU2_BENCH_REF = "c24472c044c150582182967f6f2e93980c939516"
 
 
 def get_tau2_bench_repo_url() -> str:

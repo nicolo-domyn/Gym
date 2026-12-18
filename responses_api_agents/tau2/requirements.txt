@@ -1,2 +1,2 @@
 -e nemo-gym[dev] @ ../../
-tau2[knowledge] @ git+ssh://git@github.com/igeniusai/tau2-bench.git@bfc731eccba73a2b703cbdcc2834842d35d9182d
+tau2[knowledge] @ git+ssh://git@github.com/igeniusai/tau2-bench.git@c24472c044c150582182967f6f2e93980c939516
