@@ -396,6 +396,16 @@ class SWEBenchMetrics(BaseModel):
     # against the golden (bug-patch-only) state, i.e. the failure is an infra problem, not
     # something the model's patch caused -- masked rather than scored 0.
     rebuild_infra_suspected: Optional[bool] = None
+    # [CUSTOM-EVAL-INFRA-ERROR 2026-12-18] Set by the eval step when it could not grade the
+    # agent's work for a reason that is not the agent's: "test_patch_apply_failed" (SWE-rebench,
+    # swe-bench-ext: test_patch did not apply on the restored files) or
+    # "model_patch_apply_failed" (SWE-smith: the agent's patch did not apply on the tree it was
+    # diffed from). Masked, not scored 0.
+    eval_infra_error: Optional[str] = None
+    # [CUSTOM-SWESMITH-TEST-FILES 2026-12-18] True when a SWE-smith row carries neither
+    # test_files_to_hide nor test_files_to_restore (data built before they existed): the F2P
+    # tests stayed visible and the agent's test edits were graded as they are.
+    swesmith_test_files_missing: Optional[bool] = None
     # [CUSTOM-SWE-MASK-SAMPLE 2026-11-27] Previously computed as `params.mask_sample`
     # (SWEBenchWrapperInstanceConfig) only -- that field was never part of SWEBenchMetrics
     # or SWEBenchVerifyResponse, so it could never actually reach the HTTP response body;
@@ -1084,6 +1094,97 @@ def _load_rebench_log_parsers(rebench_repo_dir: Path):
                 pass
 
 
+# [CUSTOM-TEST-PATCH-STRICT 2026-12-18] SWE-rebench and swe-bench-ext used to apply test_patch
+# with `git apply --reject ... || true` straight on top of the model patch. If the agent had
+# edited a file test_patch also changes, the conflicting hunks were dropped silently: a hidden
+# test could go missing (false 0) or an agent-edited test could survive (false 1). As the
+# official SWE-bench harness does, every file test_patch touches is now put back to HEAD (the
+# base commit, after the eval script's reset) and test_patch is applied strictly. If it still
+# fails, the eval script skips the tests and the sample is masked (eval_infra_error).
+TEST_PATCH_APPLY_FAILED = "test_patch_apply_failed"
+
+
+def _unquote_diff_path(raw: str) -> Optional[str]:
+    """Path from a `--- a/x` / `+++ b/x` / rename line: None for /dev/null, prefix dropped."""
+    path = raw.split("\t", 1)[0].strip()
+    if len(path) >= 2 and path[0] == '"' and path[-1] == '"':
+        path = path[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+    if path == "/dev/null":
+        return None
+    if path.startswith(("a/", "b/")):
+        path = path[2:]
+    return path or None
+
+
+def _test_patch_file_changes(test_patch: str) -> Tuple[List[str], List[str]]:
+    """Split the files a unified git diff touches into (restore, remove).
+
+    restore: files the patch expects at their base state (modified, deleted, renamed from).
+    remove: files the patch creates (new, renamed to), which must not exist before it applies.
+    """
+    restore: List[str] = []
+    remove: List[str] = []
+    for block in re.split(r"(?m)^(?=diff --git )", test_patch):
+        if not block.startswith("diff --git "):
+            continue
+        lines = block.splitlines()
+        old = new = None
+        seen_old = seen_new = False
+        for line in lines[1:]:
+            if line.startswith("@@"):
+                break
+            if line.startswith("--- "):
+                old, seen_old = _unquote_diff_path(line[4:]), True
+            elif line.startswith("+++ "):
+                new, seen_new = _unquote_diff_path(line[4:]), True
+            elif line.startswith("rename from "):
+                old, seen_old = line[len("rename from ") :].strip(), True
+            elif line.startswith("rename to "):
+                new, seen_new = line[len("rename to ") :].strip(), True
+        if not (seen_old or seen_new):
+            # Mode-only or binary change: only the `diff --git a/x b/y` header names the files.
+            parts = lines[0][len("diff --git ") :].split(" b/", 1)
+            if len(parts) == 2:
+                old = _unquote_diff_path(parts[0])
+                new = parts[1].strip() or None
+            if "\nnew file mode" in block:
+                old = None
+            if "\ndeleted file mode" in block:
+                new = None
+        if old and old not in restore:
+            restore.append(old)
+        if new and new != old and new not in remove:
+            remove.append(new)
+    return restore, remove
+
+
+def _strict_test_patch_apply_cmd(test_patch: str, test_patch_path: str, apply_flags: str) -> str:
+    """Bash lines that reset what test_patch touches, apply it strictly and set TEST_PATCH_APPLY_RC.
+
+    Uses no `set -e`/`set +e`, so it is safe in scripts with and without errexit.
+    """
+    if not test_patch.strip():
+        return "TEST_PATCH_APPLY_RC=0"
+    restore, remove = _test_patch_file_changes(test_patch)
+    lines = [f"git checkout -q HEAD -- {shlex.quote(path)} 2>/dev/null || true" for path in restore]
+    lines += [f"rm -f -- {shlex.quote(path)}" for path in remove]
+    lines.append(f"git apply {apply_flags} {test_patch_path} && TEST_PATCH_APPLY_RC=0 || TEST_PATCH_APPLY_RC=$?")
+    return "\n".join(lines)
+
+
+def _test_patch_failed_report(report_path: Path) -> Optional[dict]:
+    """The eval-report entry for a test_patch that did not apply, or None if it applied."""
+    rc_path = report_path.parent / "test_patch_apply_rc"
+    if not rc_path.exists() or rc_path.read_text().strip() == "0":
+        return None
+    return {
+        "resolved": False,
+        "patch_exists": True,
+        "error": f"test_patch did not apply (git apply exit code {rc_path.read_text().strip()})",
+        "eval_infra_error": TEST_PATCH_APPLY_FAILED,
+    }
+
+
 class SWERebenchDatasetProcessor(BaseDatasetHarnessProcessor):
     def setup(self) -> Path:
         setup_dir = self.parent_dir / "swe_rebench_setup"
@@ -1144,6 +1245,9 @@ REBENCH_DIR={rebench_dir} \
         test_patch = instance_dict.get("test_patch", "")
         test_patch_path = self.config.persistent_dir / "test_patch.diff"
         test_patch_path.write_text(test_patch)
+        test_patch_apply_cmd = _strict_test_patch_apply_cmd(
+            test_patch, "/root/test_patch.diff", "--recount --ignore-space-change --whitespace=nowarn"
+        )
 
         fail_to_pass = instance_dict.get("FAIL_TO_PASS", [])
         pass_to_pass = instance_dict.get("PASS_TO_PASS", [])
@@ -1217,8 +1321,16 @@ git apply --reject --recount --ignore-space-change --whitespace=nowarn /tmp/mode
 PATCH_APPLY_RC=$?
 set -e
 
-# Apply test patch
-git apply --reject --recount --ignore-space-change --whitespace=nowarn /root/test_patch.diff || true
+# [CUSTOM-TEST-PATCH-STRICT 2026-12-18] Put back every file test_patch touches, then apply it
+# strictly (was `--reject ... || true`). If it still fails, skip the tests: the sample is masked.
+mkdir -p /trajectories_mount/eval_results
+{test_patch_apply_cmd}
+echo $TEST_PATCH_APPLY_RC > /trajectories_mount/eval_results/test_patch_apply_rc
+if [ "$TEST_PATCH_APPLY_RC" -ne 0 ]; then
+  echo $PATCH_APPLY_RC > /trajectories_mount/eval_results/patch_apply_rc
+  printf '{{"_test_completed": false}}\\n' > /trajectories_mount/eval_results/report.json
+  exit 0
+fi
 
 {conda_activate_cmd}
 
@@ -1266,6 +1378,14 @@ printf '{{"_test_completed": true, "exit_code": %d}}\\n' $TEST_EXIT \
         patch_successfully_applied = patch_apply_rc_path.exists() and patch_apply_rc_path.read_text().strip() == "0"
 
         instance_id = self.config.instance_id
+
+        # [CUSTOM-TEST-PATCH-STRICT 2026-12-18] test_patch did not apply: no tests ran, mask.
+        failed = _test_patch_failed_report(report_path)
+        if failed is not None:
+            failed["patch_successfully_applied"] = patch_successfully_applied
+            report_path.write_text(json.dumps({instance_id: failed}, indent=2))
+            return
+
         instance_dict = json.loads(self.config.problem_info["instance_dict"])
         install_config = instance_dict.get("install_config", {})
         log_parser_name = install_config.get("log_parser", "")
@@ -1354,6 +1474,9 @@ class SweBenchExtDatasetProcessor(BaseDatasetHarnessProcessor):
         # Write test patch to persistent_dir (mounted into container)
         test_patch_path = self.config.persistent_dir / "test_patch.diff"
         test_patch_path.write_text(test_patch)
+        test_patch_apply_cmd = _strict_test_patch_apply_cmd(
+            test_patch, "/root/test_patch.diff", "--recount --ignore-space-change --ignore-whitespace"
+        )
 
         # Write eval metadata for host-side postprocessing
         fail_to_pass = inst.get("FAIL_TO_PASS", inst.get("fail_to_pass", []))
@@ -1417,8 +1540,15 @@ cd /testbed 2>/dev/null || cd /workspace/repo 2>/dev/null || cd /app 2>/dev/null
 # Apply model patch (agent output or golden patch)
 git apply --reject --recount --ignore-space-change --ignore-whitespace /root/patch.diff || true
 
-# Apply test patch (adds/modifies test files)
-git apply --reject --recount --ignore-space-change --ignore-whitespace /root/test_patch.diff || true
+# [CUSTOM-TEST-PATCH-STRICT 2026-12-18] Put back every file test_patch touches, then apply it
+# strictly (was `--reject ... || true`). If it still fails, skip the tests: the sample is masked.
+mkdir -p /trajectories_mount/eval_results
+{test_patch_apply_cmd}
+echo $TEST_PATCH_APPLY_RC > /trajectories_mount/eval_results/test_patch_apply_rc
+if [ "$TEST_PATCH_APPLY_RC" -ne 0 ]; then
+  printf '{{"_test_completed": false}}\\n' > /trajectories_mount/eval_results/report.json
+  exit 0
+fi
 
 # Run tests with structured output and capture to log
 mkdir -p /trajectories_mount/eval_results /workspace/test-results
@@ -1458,6 +1588,12 @@ printf '{{"_test_completed": true, "exit_code": %d}}\\n' $TEST_EXIT \
         report_path = Path(report_file)
         test_output_path = report_path.parent / "test_output.log"
         instance_id = self.config.instance_id
+
+        # [CUSTOM-TEST-PATCH-STRICT 2026-12-18] test_patch did not apply: no tests ran, mask.
+        failed = _test_patch_failed_report(report_path)
+        if failed is not None:
+            report_path.write_text(json.dumps({instance_id: failed}, indent=2))
+            return
 
         if not test_output_path.exists():
             report = {
@@ -1533,8 +1669,10 @@ class OpenHandsHarnessProcessor(BaseDatasetHarnessProcessor):
                     # only edit evaluation/ (read from Lustre, not from an image) and are
                     # idempotent, so apply them here too.
                     # [CUSTOM-SWE-AGENT-DEADLINE 2026-12-11] Same for the agent deadline.
+                    # [CUSTOM-SWESMITH-HIDE-TESTS 2026-12-18] And for hiding the F2P test files.
                     for patch_script in (
                         "patch_openhands_swesmith_hide_history.py",
+                        "patch_openhands_swesmith_hide_tests.py",
                         "patch_openhands_agent_deadline.py",
                     ):
                         self._run_setup_command(
@@ -2014,6 +2152,7 @@ def _compute_mask_sample(
     skip_reason: Optional[str] = None,
     rebuild_infra_suspected: Optional[bool] = None,
     agent_soft_stop: Optional[str] = None,
+    eval_infra_error: Optional[str] = None,
 ) -> bool:
     """Decide whether to mask this sample from the GRPO gradient.
 
@@ -2057,6 +2196,8 @@ def _compute_mask_sample(
        the exact marker (rather than "patch is empty") deliberately avoids masking a model
        that legitimately produces an empty patch for other reasons (e.g. correctly deciding
        no change is needed).
+    7) [CUSTOM-EVAL-INFRA-ERROR 2026-12-18] The eval step could not grade the agent's work for
+       a reason that is not the agent's (see SWEBenchMetrics.eval_infra_error).
 
     Extracted as a standalone, fixture-free function so it's directly unit-testable --
     _inner_responses itself needs a real Ray remote call, apptainer command, and OpenHands
@@ -2070,6 +2211,7 @@ def _compute_mask_sample(
         or lost_trajectory
         or bool(rebuild_infra_suspected)
         or skip_reason == "completions_exist_no_result"
+        or bool(eval_infra_error)
     )
 
 
@@ -3595,6 +3737,11 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
             # also failed against the golden (bug-patch-only) state -- see
             # _golden_rebuild_also_fails. Absent for every other dataset/outcome.
             metrics_to_update["rebuild_infra_suspected"] = report[params.instance_id].get("rebuild_infra_suspected")
+            # [CUSTOM-EVAL-INFRA-ERROR 2026-12-18] and [CUSTOM-SWESMITH-TEST-FILES 2026-12-18]
+            metrics_to_update["eval_infra_error"] = report[params.instance_id].get("eval_infra_error")
+            metrics_to_update["swesmith_test_files_missing"] = report[params.instance_id].get(
+                "swesmith_test_files_missing"
+            )
         else:
             metrics_to_update["resolved"] = False
 
@@ -3636,6 +3783,7 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
             # the eval report that was just produced -- persisted_metrics was read from disk
             # before that, so it would never see it (same reasoning as resolved_now above).
             rebuild_infra_suspected=metrics_to_update.get("rebuild_infra_suspected"),
+            eval_infra_error=metrics_to_update.get("eval_infra_error"),
         )
 
         update_metrics(params.metrics_fpath, metrics_to_update)

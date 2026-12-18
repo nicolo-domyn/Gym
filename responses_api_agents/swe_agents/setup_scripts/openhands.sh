@@ -97,6 +97,9 @@ git checkout $agent_framework_commit
 #     the agent cannot read the bug-free parent or the bug diff from git. Must run after the
 #     SWE-smith patch above, which introduces the text it edits. Also applied to an existing
 #     setup by OpenHandsHarnessProcessor.setup() (app.py), which skips this script otherwise.
+#   - swesmith_hide_tests: deletes the instance's test_files_to_hide (the files holding the F2P
+#     tests) right after the SWE-smith bug patch, before the history-hiding commit. Must run
+#     after swesmith_dataset_type. Also applied to an existing setup, like swesmith_hide_history.
 #   - agent_deadline: stops the agent at NEMO_GYM_AGENT_DEADLINE (set by app.py shortly before
 #     swebench_agent_timeout) so complete_runtime() still extracts its patch and the episode is
 #     graded instead of killed. Also applied to an existing setup by setup(), like hide_history.
@@ -128,6 +131,9 @@ python3 "$(dirname "${BASH_SOURCE[0]}")/patch_openhands_swesmith_dataset_type.py
 
 echo "Applying CUSTOM-SWESMITH-HIDE-HISTORY patch to OpenHands' run_infer.py..."
 python3 "$(dirname "${BASH_SOURCE[0]}")/patch_openhands_swesmith_hide_history.py" "$openhands_dir"
+
+echo "Applying CUSTOM-SWESMITH-HIDE-TESTS patch to OpenHands' run_infer.py..."
+python3 "$(dirname "${BASH_SOURCE[0]}")/patch_openhands_swesmith_hide_tests.py" "$openhands_dir"
 
 echo "Applying CUSTOM-SWE-AGENT-DEADLINE patch to OpenHands' run_infer.py..."
 python3 "$(dirname "${BASH_SOURCE[0]}")/patch_openhands_agent_deadline.py" "$openhands_dir"
