@@ -103,10 +103,12 @@ def fake_swesmith(monkeypatch):
         monkeypatch.setitem(sys.modules, name, module)
 
 
-def _run(tmp_path: Path, model_patch: str, **test_files) -> dict:
+def _run(tmp_path: Path, model_patch: str, prepare=None, **test_files) -> dict:
     bug_patch = _bug_patch(tmp_path)
     testbed = tmp_path / "testbed"
     _make_repo(testbed)
+    if prepare is not None:
+        prepare(testbed)
     instance = {
         "instance_id": "repo.abc.bug__1",
         "repo": "o/repo",
@@ -153,6 +155,7 @@ def _weaken_p2p_and_f2p(repo: Path) -> None:
 
 
 HIDE = {"test_files_to_hide": [F2P], "test_files_to_restore": [F2P, P2P]}
+RESTORE_ONLY = {"test_files_to_hide": [], "test_files_to_restore": [F2P, P2P]}
 
 
 def test_real_fix_is_resolved(tmp_path, fake_swesmith):
@@ -206,21 +209,101 @@ def test_files_the_bug_patch_touches_are_never_hidden_or_restored(tmp_path, fake
     assert report["resolved"] is True
 
 
-def test_malformed_list_is_masked(tmp_path, fake_swesmith):
+@pytest.mark.parametrize("bad", [float("nan"), {"a": 1}, "not json", None])
+def test_malformed_lists_count_as_missing_not_masked(tmp_path, fake_swesmith, bad):
+    # Review: NaN (pandas' missing cell, serialized as `NaN`), a dict or bad JSON used to raise
+    # and mask the sample, while the agent side treated them as missing. Now both sides agree.
     bug = _bug_patch(tmp_path / "b")
-    report = _run(tmp_path, _model_patch(tmp_path, bug, [], _fix), test_files_to_hide="not json")
-    assert report["eval_infra_error"] == driver.EVAL_SETUP_FAILED
+    patch = _model_patch(tmp_path, bug, [], _fix)
+    report = _run(tmp_path, patch, test_files_to_hide=bad, test_files_to_restore=bad)
+    assert report["resolved"] is True
+    assert "eval_infra_error" not in report
+    assert report["swesmith_test_files_missing"] is True
+
+
+def test_nan_written_by_json_dumps_is_read_as_missing(tmp_path, fake_swesmith):
+    bug = _bug_patch(tmp_path / "b")
+    report = _run(tmp_path, _model_patch(tmp_path, bug, [], _fix), test_files_to_hide=float("nan"))
+    assert "NaN" in (tmp_path / "data.jsonl").read_text()
+    assert report["swesmith_test_files_missing"] is True
 
 
 @pytest.mark.parametrize(
     "value, expected",
     [
         (None, None),
+        (float("nan"), None),
+        ({"a": 1}, None),
+        ("not json", None),
+        ("", []),
         ([], []),
         ('["a/b.py", "c.py"]', ["a/b.py", "c.py"]),
-        (["ok.py", "/abs.py", "../up.py", "x/../y.py", ".git/config", "", 3], ["ok.py"]),
+        (["ok.py", "/abs.py", "../up.py", "x/../y.py", ".git/config", "", ".", "./", 3], ["ok.py"]),
     ],
 )
 def test_test_file_list(value, expected):
     instance = {} if value is None else {"k": value}
     assert driver._test_file_list(instance, "k") == expected
+
+
+# --- Review of PR #17: restores come from HEAD, with nothing staged, no hooks and no globs. ---
+
+
+def test_nothing_is_staged_so_untracked_build_output_survives_the_golden_reset(tmp_path, fake_swesmith):
+    # `git add -A` used to stage the whole tree, untracked build output included; the golden
+    # rebuild's `git reset --hard` then deleted it (no_build_dir), and hashing it was slow.
+    def build(testbed):
+        (testbed / "build").mkdir()
+        (testbed / "build" / "out.o").write_text("compiled\n")
+
+    bug = _bug_patch(tmp_path / "b")
+    report = _run(tmp_path, _model_patch(tmp_path, bug, [F2P], _fix), prepare=build, **HIDE)
+    assert report["resolved"] is True
+    testbed = tmp_path / "testbed"
+    assert _git(testbed, "diff", "--cached", "--name-only") == ""
+    _git(testbed, "reset", "--hard")  # what _golden_rebuild_also_fails() does first
+    assert (testbed / "build" / "out.o").exists()
+
+
+def test_failing_post_checkout_hook_does_not_mask(tmp_path, fake_swesmith):
+    def hook(testbed):
+        path = testbed / ".git" / "hooks" / "post-checkout"
+        path.write_text("#!/bin/sh\nexit 1\n")
+        path.chmod(0o755)
+
+    bug = _bug_patch(tmp_path / "b")
+    report = _run(tmp_path, _model_patch(tmp_path, bug, [], _weaken_p2p_and_f2p), prepare=hook, **RESTORE_ONLY)
+    assert "eval_infra_error" not in report
+    assert report["resolved"] is False  # the weakened tests were still restored
+
+
+def test_restore_from_head_takes_exact_paths_only(tmp_path):
+    repo = tmp_path / "r"
+    (repo / "d").mkdir(parents=True)
+    for name in ("t[ab].py", "ta.py", "d/x.py"):
+        (repo / name).write_text("clean\n")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "c")
+    for name in ("t[ab].py", "ta.py", "d/x.py"):
+        (repo / name).write_text("edited\n")
+    # A glob-like name, a directory and a path HEAD lacks: only the first is restored.
+    assert driver._restore_from_head(str(repo), ["t[ab].py", "d", "missing.py"]) is None
+    assert (repo / "t[ab].py").read_text() == "clean\n"
+    assert (repo / "ta.py").read_text() == "edited\n"
+    assert (repo / "d" / "x.py").read_text() == "edited\n"
+
+
+def test_failing_ls_tree_is_masked_not_skipped(tmp_path, fake_swesmith, monkeypatch):
+    real_git = driver._git
+
+    def git(testbed_dir, *args):
+        if "ls-tree" in args:
+            return subprocess.CompletedProcess(args, 128, b"", b"fatal: broken\xff")
+        return real_git(testbed_dir, *args)
+
+    monkeypatch.setattr(driver, "_git", git)
+    bug = _bug_patch(tmp_path / "b")
+    report = _run(tmp_path, _model_patch(tmp_path, bug, [], _weaken_p2p_and_f2p), **RESTORE_ONLY)
+    assert report["eval_infra_error"] == driver.EVAL_SETUP_FAILED
+    assert "fatal: broken" in report["error"]

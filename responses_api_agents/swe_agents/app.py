@@ -1101,56 +1101,165 @@ def _load_rebench_log_parsers(rebench_repo_dir: Path):
 # official SWE-bench harness does, every file test_patch touches is now put back to HEAD (the
 # base commit, after the eval script's reset) and test_patch is applied strictly. If it still
 # fails, the eval script skips the tests and the sample is masked (eval_infra_error).
+# swe-bench-ext rows may have no base_commit, or no .git at all, so there HEAD cannot be trusted:
+# the files are put back from a snapshot of their pre-model-patch state instead, kept in a
+# throwaway bare repo that holds only those few files (see _test_patch_snapshot_cmd).
 TEST_PATCH_APPLY_FAILED = "test_patch_apply_failed"
+# No hooks (a failing post-checkout hook fails the checkout), no globs in paths (`t[ab].py`
+# would also reset `ta.py`).
+_SAFE_GIT = "git -c core.hooksPath=/dev/null --literal-pathspecs"
+_TEST_SNAP_GIT = f'GIT_DIR="$TEST_SNAP" GIT_WORK_TREE="$PWD" {_SAFE_GIT}'
 
 
-def _unquote_diff_path(raw: str) -> Optional[str]:
-    """Path from a `--- a/x` / `+++ b/x` / rename line: None for /dev/null, prefix dropped."""
-    path = raw.split("\t", 1)[0].strip()
-    if len(path) >= 2 and path[0] == '"' and path[-1] == '"':
-        path = path[1:-1].replace('\\"', '"').replace("\\\\", "\\")
-    if path == "/dev/null":
+_C_ESCAPES = {"a": 7, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11, "\\": 92, '"': 34}
+_HUNK_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+
+
+def _diff_path(raw: str, strip: bool, git_style: bool = True) -> Optional[str]:
+    """Path from a `--- a/x` / `+++ b/x` / `rename from x` field: None for /dev/null.
+
+    Decodes git's quoted form (`"caf\\303\\251.py"`: C escapes plus octal bytes). With `strip`,
+    drops the first component as `git apply` does by default (-p1): `a/`/`b/` in a git diff,
+    whatever it is in a plain `diff -u`. Rename and copy fields carry no prefix.
+    """
+    path = raw.rstrip("\n")
+    if path.startswith('"'):
+        end = 1
+        out = bytearray()
+        while end < len(path) and path[end] != '"':
+            c = path[end]
+            if c == "\\" and end + 1 < len(path):
+                octal = path[end + 1 : end + 4]
+                if len(octal) == 3 and all(ch in "01234567" for ch in octal):
+                    out.append(int(octal, 8))
+                    end += 4
+                    continue
+                if path[end + 1] in _C_ESCAPES:
+                    out.append(_C_ESCAPES[path[end + 1]])
+                    end += 2
+                    continue
+            out += c.encode("utf-8")
+            end += 1
+        path = out.decode("utf-8", errors="replace")
+    else:
+        path = path.split("\t", 1)[0].rstrip()
+    if path == "/dev/null" or not path:
         return None
-    if path.startswith(("a/", "b/")):
-        path = path[2:]
+    if strip:
+        if git_style:
+            if path.startswith(("a/", "b/")):
+                path = path[2:]
+        else:
+            path = path.split("/", 1)[1] if "/" in path else path
     return path or None
 
 
+def _test_patch_entries(test_patch: str) -> List[dict]:
+    """One dict per file a unified diff touches: old/new path, its first line, and whether it is a
+    binary change without data ("Binary files a/x and b/y differ"), which no `git apply` can apply.
+
+    Hunks are counted, so a removed line that reads `--- x` is never taken for a file header.
+    Accepts git diffs and plain `diff -u` output (no `diff --git` line).
+    """
+    lines = test_patch.splitlines(keepends=True)
+    entries: List[dict] = []
+    entry: Optional[dict] = None
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        hunk = _HUNK_RE.match(line)
+        if line.startswith("diff --git "):
+            entry = {"git": True, "old": None, "new": None, "seen": False, "binary": False, "data": False}
+            entry["start"] = i
+            entries.append(entry)
+            header = line[len("diff --git ") :].rstrip("\n")
+            parts = header.split(" b/", 1) if not header.startswith('"') else []
+            if len(parts) == 2:
+                entry["header_old"] = _diff_path(parts[0], strip=True)
+                entry["header_new"] = parts[1] or None
+            i += 1
+            continue
+        if entry is not None and hunk:
+            old_left = int(hunk.group(1)) if hunk.group(1) is not None else 1
+            new_left = int(hunk.group(2)) if hunk.group(2) is not None else 1
+            i += 1
+            while i < len(lines) and (old_left > 0 or new_left > 0):
+                body = lines[i]
+                if body.startswith("-"):
+                    old_left -= 1
+                elif body.startswith("+"):
+                    new_left -= 1
+                elif body.startswith("\\"):
+                    pass
+                else:
+                    old_left -= 1
+                    new_left -= 1
+                i += 1
+            continue
+        if line.startswith("--- ") and i + 1 < len(lines) and lines[i + 1].startswith("+++ "):
+            if entry is None or not entry["git"] or entry["seen"]:
+                entry = {"git": False, "old": None, "new": None, "seen": False, "binary": False, "data": False}
+                entry["start"] = i
+                entries.append(entry)
+            entry["old"] = _diff_path(line[4:], strip=True, git_style=entry["git"])
+            entry["new"] = _diff_path(lines[i + 1][4:], strip=True, git_style=entry["git"])
+            entry["seen"] = True
+            i += 2
+            continue
+        if entry is not None:
+            if line.startswith("rename from ") or line.startswith("copy from "):
+                entry["old"] = _diff_path(line.split(" from ", 1)[1], strip=False)
+                entry["seen"] = entry["seen"] or line.startswith("rename")
+            elif line.startswith("rename to ") or line.startswith("copy to "):
+                entry["new"] = _diff_path(line.split(" to ", 1)[1], strip=False)
+                entry["seen"] = True
+            elif line.startswith("new file mode"):
+                entry["created"] = True
+            elif line.startswith("deleted file mode"):
+                entry["deleted"] = True
+            elif line.startswith("Binary files "):
+                entry["binary"] = True
+            elif line.startswith("GIT binary patch"):
+                entry["data"] = True
+        i += 1
+    for entry in entries:
+        if not entry["seen"] and entry["git"]:
+            # Mode-only or binary change: only the `diff --git a/x b/y` header names the files.
+            entry["old"] = None if entry.get("created") else entry.get("header_old")
+            entry["new"] = None if entry.get("deleted") else entry.get("header_new")
+    return entries
+
+
+def _drop_dataless_binary_diffs(test_patch: str) -> str:
+    """test_patch without its "Binary files ... differ" entries, which carry no data.
+
+    A strict `git apply` refuses the whole patch over one of them ("cannot apply binary patch
+    without full index line"); `--reject` used to skip just that file. Skipping it here keeps
+    that behaviour for the binary file while the text files still apply strictly.
+    """
+    entries = _test_patch_entries(test_patch)
+    if not any(e["binary"] and not e["data"] for e in entries):
+        return test_patch
+    lines = test_patch.splitlines(keepends=True)
+    # Each entry runs from its first line to the next entry's; lines before the first are kept.
+    bounds = [e["start"] for e in entries] + [len(lines)]
+    kept = lines[: bounds[0]]
+    for e, end in zip(entries, bounds[1:]):
+        if not (e["binary"] and not e["data"]):
+            kept += lines[e["start"] : end]
+    return "".join(kept)
+
+
 def _test_patch_file_changes(test_patch: str) -> Tuple[List[str], List[str]]:
-    """Split the files a unified git diff touches into (restore, remove).
+    """Split the files a unified diff touches into (restore, remove).
 
     restore: files the patch expects at their base state (modified, deleted, renamed from).
     remove: files the patch creates (new, renamed to), which must not exist before it applies.
     """
     restore: List[str] = []
     remove: List[str] = []
-    for block in re.split(r"(?m)^(?=diff --git )", test_patch):
-        if not block.startswith("diff --git "):
-            continue
-        lines = block.splitlines()
-        old = new = None
-        seen_old = seen_new = False
-        for line in lines[1:]:
-            if line.startswith("@@"):
-                break
-            if line.startswith("--- "):
-                old, seen_old = _unquote_diff_path(line[4:]), True
-            elif line.startswith("+++ "):
-                new, seen_new = _unquote_diff_path(line[4:]), True
-            elif line.startswith("rename from "):
-                old, seen_old = line[len("rename from ") :].strip(), True
-            elif line.startswith("rename to "):
-                new, seen_new = line[len("rename to ") :].strip(), True
-        if not (seen_old or seen_new):
-            # Mode-only or binary change: only the `diff --git a/x b/y` header names the files.
-            parts = lines[0][len("diff --git ") :].split(" b/", 1)
-            if len(parts) == 2:
-                old = _unquote_diff_path(parts[0])
-                new = parts[1].strip() or None
-            if "\nnew file mode" in block:
-                old = None
-            if "\ndeleted file mode" in block:
-                new = None
+    for entry in _test_patch_entries(test_patch):
+        old, new = entry["old"], entry["new"]
         if old and old not in restore:
             restore.append(old)
         if new and new != old and new not in remove:
@@ -1158,18 +1267,60 @@ def _test_patch_file_changes(test_patch: str) -> Tuple[List[str], List[str]]:
     return restore, remove
 
 
-def _strict_test_patch_apply_cmd(test_patch: str, test_patch_path: str, apply_flags: str) -> str:
-    """Bash lines that reset what test_patch touches, apply it strictly and set TEST_PATCH_APPLY_RC.
+def _test_patch_snapshot_cmd(test_patch: str) -> str:
+    """Bash lines, run BEFORE the model patch, that save the files test_patch expects at their
+    base state into a throwaway bare repo ($TEST_SNAP), for _strict_test_patch_apply_cmd(...,
+    from_snapshot=True). Only those files are hashed, never the tree; the repo itself (and its
+    .git, if any) is not touched. Sets TEST_SNAP_RC (0 = saved) and never fails itself.
+    """
+    restore, _ = _test_patch_file_changes(test_patch)
+    quoted = " ".join(shlex.quote(path) for path in restore)
+    return "\n".join(
+        [
+            "TEST_SNAP=/tmp/test_patch_snapshot.$$.git",
+            "TEST_SNAP_FILES=()",
+            f'for p in {quoted}; do if [ -f "$p" ] || [ -L "$p" ]; then TEST_SNAP_FILES+=("$p"); fi; done'
+            if restore
+            else ":",
+            'rm -rf "$TEST_SNAP"',
+            f'if git init -q --bare "$TEST_SNAP" >/dev/null 2>&1 && {{ [ ${{#TEST_SNAP_FILES[@]}} -eq 0 ] || '
+            f'{_TEST_SNAP_GIT} add -f -- "${{TEST_SNAP_FILES[@]}}"; }}; then TEST_SNAP_RC=0; else TEST_SNAP_RC=1; fi',
+        ]
+    )
 
-    Uses no `set -e`/`set +e`, so it is safe in scripts with and without errexit.
+
+def _strict_test_patch_apply_cmd(
+    test_patch: str, test_patch_path: str, apply_flags: str, from_snapshot: bool = False
+) -> str:
+    """Bash lines that reset what test_patch touches, apply it strictly and set TEST_PATCH_APPLY_RC
+    (0, git apply's exit code, or `snapshot_failed`: compare it as a string).
+
+    Files are put back from HEAD, or with `from_snapshot` from the copy _test_patch_snapshot_cmd
+    saved before the model patch. Uses no `set -e`/`set +e` and never fails itself, so it is safe
+    in scripts with and without errexit. Pass the patch already through _drop_dataless_binary_diffs.
     """
     if not test_patch.strip():
         return "TEST_PATCH_APPLY_RC=0"
     restore, remove = _test_patch_file_changes(test_patch)
-    lines = [f"git checkout -q HEAD -- {shlex.quote(path)} 2>/dev/null || true" for path in restore]
-    lines += [f"rm -f -- {shlex.quote(path)}" for path in remove]
-    lines.append(f"git apply {apply_flags} {test_patch_path} && TEST_PATCH_APPLY_RC=0 || TEST_PATCH_APPLY_RC=$?")
-    return "\n".join(lines)
+    apply = f"git apply {apply_flags} {test_patch_path} && TEST_PATCH_APPLY_RC=0 || TEST_PATCH_APPLY_RC=$?"
+    removes = [f"rm -rf -- {shlex.quote(path)} || true" for path in remove]
+    if not from_snapshot:
+        lines = [f"{_SAFE_GIT} checkout -q HEAD -- {shlex.quote(path)} 2>/dev/null || true" for path in restore]
+        return "\n".join(lines + removes + [apply])
+    return "\n".join(
+        [
+            'if [ "$TEST_SNAP_RC" = 0 ] && [ ${#TEST_SNAP_FILES[@]} -gt 0 ]; then',
+            f'  {_TEST_SNAP_GIT} checkout -q -- "${{TEST_SNAP_FILES[@]}}" || TEST_SNAP_RC=1',
+            "fi",
+            *removes,
+            'if [ "$TEST_SNAP_RC" = 0 ]; then',
+            f"  {apply}",
+            "else",
+            "  TEST_PATCH_APPLY_RC=snapshot_failed",
+            "fi",
+            'rm -rf "$TEST_SNAP"',
+        ]
+    )
 
 
 def _test_patch_failed_report(report_path: Path) -> Optional[dict]:
@@ -1177,10 +1328,15 @@ def _test_patch_failed_report(report_path: Path) -> Optional[dict]:
     rc_path = report_path.parent / "test_patch_apply_rc"
     if not rc_path.exists() or rc_path.read_text().strip() == "0":
         return None
+    rc = rc_path.read_text().strip()
     return {
         "resolved": False,
         "patch_exists": True,
-        "error": f"test_patch did not apply (git apply exit code {rc_path.read_text().strip()})",
+        "error": (
+            f"test_patch did not apply (git apply exit code {rc})"
+            if rc.isdigit()
+            else f"test_patch not applied: the files it touches could not be reset ({rc})"
+        ),
         "eval_infra_error": TEST_PATCH_APPLY_FAILED,
     }
 
@@ -1242,7 +1398,8 @@ REBENCH_DIR={rebench_dir} \
             f"/{repo_name}" if self.config.problem_info["dataset_name"] == "SWE-rebench-V2" else "/testbed"
         )
 
-        test_patch = instance_dict.get("test_patch", "")
+        # [CUSTOM-TEST-PATCH-STRICT 2026-12-21] Data-less binary entries can never apply.
+        test_patch = _drop_dataless_binary_diffs(instance_dict.get("test_patch", "") or "")
         test_patch_path = self.config.persistent_dir / "test_patch.diff"
         test_patch_path.write_text(test_patch)
         test_patch_apply_cmd = _strict_test_patch_apply_cmd(
@@ -1326,7 +1483,7 @@ set -e
 mkdir -p /trajectories_mount/eval_results
 {test_patch_apply_cmd}
 echo $TEST_PATCH_APPLY_RC > /trajectories_mount/eval_results/test_patch_apply_rc
-if [ "$TEST_PATCH_APPLY_RC" -ne 0 ]; then
+if [ "$TEST_PATCH_APPLY_RC" != 0 ]; then
   echo $PATCH_APPLY_RC > /trajectories_mount/eval_results/patch_apply_rc
   printf '{{"_test_completed": false}}\\n' > /trajectories_mount/eval_results/report.json
   exit 0
@@ -1468,14 +1625,21 @@ class SweBenchExtDatasetProcessor(BaseDatasetHarnessProcessor):
 
         base_command = inst.get("test_command", "")
         base_commit = inst.get("base_commit", "")
-        test_patch = inst.get("test_patch", "")
+        # [CUSTOM-TEST-PATCH-STRICT 2026-12-21] Data-less binary entries can never apply.
+        test_patch = _drop_dataless_binary_diffs(inst.get("test_patch", "") or "")
         test_framework = inst.get("test_framework", "")
 
         # Write test patch to persistent_dir (mounted into container)
         test_patch_path = self.config.persistent_dir / "test_patch.diff"
         test_patch_path.write_text(test_patch)
+        # [CUSTOM-TEST-PATCH-STRICT 2026-12-21] No base_commit or no .git: HEAD may not be the
+        # agent's starting tree, so restore from a snapshot taken before the model patch.
+        test_patch_snapshot_cmd = _test_patch_snapshot_cmd(test_patch)
         test_patch_apply_cmd = _strict_test_patch_apply_cmd(
-            test_patch, "/root/test_patch.diff", "--recount --ignore-space-change --ignore-whitespace"
+            test_patch,
+            "/root/test_patch.diff",
+            "--recount --ignore-space-change --ignore-whitespace",
+            from_snapshot=True,
         )
 
         # Write eval metadata for host-side postprocessing
@@ -1537,15 +1701,19 @@ cd /testbed 2>/dev/null || cd /workspace/repo 2>/dev/null || cd /app 2>/dev/null
 # Reset to base commit if specified
 {reset_cmd}
 
+# [CUSTOM-TEST-PATCH-STRICT 2026-12-21] Save the files test_patch touches, as they are before the
+# model patch, so they can be put back even without a usable HEAD.
+{test_patch_snapshot_cmd}
+
 # Apply model patch (agent output or golden patch)
 git apply --reject --recount --ignore-space-change --ignore-whitespace /root/patch.diff || true
 
-# [CUSTOM-TEST-PATCH-STRICT 2026-12-18] Put back every file test_patch touches, then apply it
+# [CUSTOM-TEST-PATCH-STRICT 2026-12-18] Put back every file test_patch touches (from the snapshot), then apply it
 # strictly (was `--reject ... || true`). If it still fails, skip the tests: the sample is masked.
 mkdir -p /trajectories_mount/eval_results
 {test_patch_apply_cmd}
 echo $TEST_PATCH_APPLY_RC > /trajectories_mount/eval_results/test_patch_apply_rc
-if [ "$TEST_PATCH_APPLY_RC" -ne 0 ]; then
+if [ "$TEST_PATCH_APPLY_RC" != 0 ]; then
   printf '{{"_test_completed": false}}\\n' > /trajectories_mount/eval_results/report.json
   exit 0
 fi

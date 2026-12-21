@@ -81,13 +81,16 @@ _JEST_FILE_LEVEL_NAME_RE = re.compile(r"^[\w.\-]*::|^(?:jest|vitest)_summary_\d+
 # not count (upstream swesmith/harness/utils.py reverts F2P + P2P test files after the model
 # patch). Both lists come precomputed in the instance (finer-flows' SWE-smith adapter): upstream's
 # own get_test_files() would clone the repo's GitHub mirror on every eval. main() therefore:
-#   1. applies the bug patch and stages it (`git add -A`: the index holds the bugged tree);
+#   1. applies the bug patch;
 #   2. deletes `test_files_to_hide`, rebuilding the exact tree the agent's patch was diffed from;
 #   3. applies the model patch -- a failure here is not the agent's (same tree), so it is masked;
-#   4. checks `test_files_to_hide` + `test_files_to_restore` out of the index, undoing any edit.
+#   4. checks `test_files_to_hide` + `test_files_to_restore` out of HEAD, undoing any edit.
 # Files the bug patch touches are never deleted or restored: that would remove the bug or undo
-# the agent's fix. With neither key in the instance (older data) steps 2 and 4 are skipped and the
-# report says so (swesmith_test_files_missing).
+# the agent's fix. Every other file is the same in HEAD (the clean commit `git reset --hard` went
+# back to) and in the bugged tree, so step 4 needs nothing staged: it costs O(listed files), and
+# the golden rebuild's `git reset --hard` has no staged build output to delete. With neither key
+# in the instance (older data) steps 2 and 4 are skipped and the report says so
+# (swesmith_test_files_missing).
 TEST_FILES_TO_HIDE_KEY = "test_files_to_hide"
 TEST_FILES_TO_RESTORE_KEY = "test_files_to_restore"
 MODEL_PATCH_APPLY_FAILED = "model_patch_apply_failed"
@@ -110,38 +113,58 @@ def _is_safe_repo_path(path: str) -> bool:
 
 
 def _test_file_list(instance: dict, key: str):
-    """The instance's list of repo-relative paths under `key`, or None if the key is absent.
+    """The instance's list of repo-relative paths under `key`, or None if it has none.
 
     Accepts a list or its JSON encoding (finer-flows may store either); unsafe paths are dropped.
+    Anything else -- an absent key, null, NaN (pandas' missing cell), a dict, unparseable JSON --
+    counts as missing, exactly as patch_openhands_swesmith_hide_tests.py treats it on the agent
+    side: the two sides must agree on what the agent saw.
     """
     value = instance.get(key)
-    if value is None:
-        return None
     if isinstance(value, str):
-        value = json.loads(value) if value.strip() else []
+        try:
+            value = json.loads(value) if value.strip() else []
+        except ValueError:
+            return None
     if not isinstance(value, list):
-        raise ValueError(f"{key} must be a list of paths, got {type(value).__name__}")
+        return None
     return [p for p in value if isinstance(p, str) and _is_safe_repo_path(p)]
 
 
-def _git(testbed_dir: str, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", *args], cwd=testbed_dir, capture_output=True, text=True)
+# Restores must not run the repo's hooks (a failing post-checkout hook fails the checkout) nor
+# expand globs in paths (`t[ab].py` would also reset `ta.py`).
+_GIT_SAFE_ARGS = ("-c", "core.hooksPath=/dev/null", "--literal-pathspecs")
 
 
-def _restore_from_index(testbed_dir: str, paths: list) -> subprocess.CompletedProcess | None:
-    """`git checkout -- <paths>` from the index, for the paths the index holds; None if no path is there."""
-    literal = [f":(literal){p}" for p in paths]
+def _git(testbed_dir: str, *args) -> subprocess.CompletedProcess:
+    """Run git with bytes I/O: paths need not be UTF-8. Use _stderr() for messages."""
+    return subprocess.run(["git", *_GIT_SAFE_ARGS, *args], cwd=testbed_dir, capture_output=True)
+
+
+def _stderr(result: subprocess.CompletedProcess) -> str:
+    return result.stderr.decode("utf-8", errors="replace")
+
+
+def _restore_from_head(testbed_dir: str, paths: list) -> subprocess.CompletedProcess | None:
+    """`git checkout HEAD -- <paths>` for the listed paths that are files in HEAD.
+
+    Returns the first failing git call (ls-tree or checkout), else None. Paths HEAD does not
+    hold are skipped: one of them would fail the whole checkout. Only exact matches count, so a
+    directory in the list never resets the files under it.
+    """
+    wanted = {os.fsencode(p) for p in paths}
     tracked = []
-    for i in range(0, len(literal), _GIT_PATHSPEC_CHUNK):
-        listed = _git(testbed_dir, "ls-files", "-z", "--", *literal[i : i + _GIT_PATHSPEC_CHUNK])
-        tracked += [p for p in listed.stdout.split("\0") if p]
-    result = None
+    for i in range(0, len(paths), _GIT_PATHSPEC_CHUNK):
+        chunk = [os.fsencode(p) for p in paths[i : i + _GIT_PATHSPEC_CHUNK]]
+        listed = _git(testbed_dir, "ls-tree", "-r", "-z", "--name-only", "HEAD", "--", *chunk)
+        if listed.returncode != 0:
+            return listed
+        tracked += [p for p in listed.stdout.split(b"\0") if p in wanted]
     for i in range(0, len(tracked), _GIT_PATHSPEC_CHUNK):
-        chunk = [f":(literal){p}" for p in tracked[i : i + _GIT_PATHSPEC_CHUNK]]
-        result = _git(testbed_dir, "checkout", "--", *chunk)
+        result = _git(testbed_dir, "checkout", "HEAD", "--", *tracked[i : i + _GIT_PATHSPEC_CHUNK])
         if result.returncode != 0:
             return result
-    return result
+    return None
 
 
 def _expected_test_names(instance: dict) -> list:
@@ -557,14 +580,8 @@ def main() -> int:
         return 0
 
     # [CUSTOM-SWESMITH-TEST-FILES 2026-12-18] See TEST_FILES_TO_HIDE_KEY above.
-    try:
-        to_hide = _test_file_list(instance, TEST_FILES_TO_HIDE_KEY)
-        to_restore = _test_file_list(instance, TEST_FILES_TO_RESTORE_KEY)
-    except ValueError as e:  # malformed data (json.JSONDecodeError is a ValueError too)
-        report["error"] = f"bad test file list in instance: {e}"
-        report["eval_infra_error"] = EVAL_SETUP_FAILED
-        write_report(report)
-        return 0
+    to_hide = _test_file_list(instance, TEST_FILES_TO_HIDE_KEY)
+    to_restore = _test_file_list(instance, TEST_FILES_TO_RESTORE_KEY)
     test_files_known = to_hide is not None or to_restore is not None
     bug_files = _patch_files(bug_patch)
     to_hide = [p for p in (to_hide or []) if p not in bug_files]
@@ -572,12 +589,6 @@ def main() -> int:
     if not test_files_known:
         report["swesmith_test_files_missing"] = True
     else:
-        staged = _git(args.testbed_dir, "add", "-A")
-        if staged.returncode != 0:
-            report["error"] = f"git add -A (bugged tree) failed: {staged.stderr}"
-            report["eval_infra_error"] = EVAL_SETUP_FAILED
-            write_report(report)
-            return 0
         for path in to_hide:
             hidden = Path(args.testbed_dir) / path
             if hidden.is_file() or hidden.is_symlink():
@@ -604,9 +615,9 @@ def main() -> int:
 
     # [CUSTOM-SWESMITH-TEST-FILES 2026-12-18] Graded test files back to their bugged-repo version.
     if to_restore:
-        restored = _restore_from_index(args.testbed_dir, to_restore)
-        if restored is not None and restored.returncode != 0:
-            report["error"] = f"restoring test files failed: {restored.stderr}"
+        failed = _restore_from_head(args.testbed_dir, to_restore)
+        if failed is not None:
+            report["error"] = f"restoring test files failed: {_stderr(failed)}"
             report["eval_infra_error"] = EVAL_SETUP_FAILED
             write_report(report)
             return 0

@@ -3,6 +3,7 @@
 """[CUSTOM-SWESMITH-HIDE-TESTS] setup_scripts/patch_openhands_swesmith_hide_tests.py."""
 
 import importlib.util
+import subprocess
 import types
 from pathlib import Path
 
@@ -33,12 +34,18 @@ class _Action:
 
 
 class _Runtime:
-    def __init__(self):
+    """Runs each command for real with bash in `cwd` (the repo), like OpenHands' sandbox."""
+
+    def __init__(self, cwd=None):
+        self.cwd = cwd
         self.commands = []
 
     def run_action(self, action):
         self.commands.append(action.command)
-        return types.SimpleNamespace(exit_code=0)
+        if self.cwd is None or action.command.startswith("git apply"):  # the bug patch itself: not under test
+            return types.SimpleNamespace(exit_code=0)
+        done = subprocess.run(["bash", "-c", action.command], cwd=self.cwd, capture_output=True, text=True)
+        return types.SimpleNamespace(exit_code=done.returncode, output=done.stdout + done.stderr)
 
 
 class _Logger:
@@ -72,12 +79,23 @@ def _patched(tmp_path) -> str:
     return target.read_text()
 
 
-def _run(tmp_path, instance):
+def _run(tmp_path, instance, repo=None):
     namespace = {}
     exec(_patched(tmp_path), namespace)
-    runtime, logger = _Runtime(), _Logger()
+    runtime, logger = _Runtime(repo), _Logger()
     namespace["initialize_runtime"](instance, runtime, BUG_PATCH, _Action, logger, _assert_and_raise)
     return runtime.commands, logger.warnings
+
+
+def _repo(tmp_path):
+    repo = tmp_path / "repo"
+    for path in ["src/mod.py", "tests/test_mod.py", "tests/b c.py", "tests/keep.py", "tests/data/x.json"]:
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_text("x\n")
+    (repo / "tests" / "__pycache__").mkdir()
+    for pyc in ["test_mod.cpython-311.pyc", "test_mod.cpython-312.pyc", "keep.cpython-311.pyc"]:
+        (repo / "tests" / "__pycache__" / pyc).write_text("compiled\n")
+    return repo
 
 
 def test_patch_is_idempotent_and_needs_the_dataset_type_patch(tmp_path):
@@ -100,23 +118,52 @@ def test_patch_is_idempotent_and_needs_the_dataset_type_patch(tmp_path):
         _NumpyLike(["tests/test_mod.py", "tests/b c.py"]),
     ],
 )
-def test_hidden_files_are_deleted_after_the_bug_patch(tmp_path, value):
-    commands, warnings = _run(tmp_path, {"instance_id": "x", "test_files_to_hide": value})
-    assert commands == ["git apply --verbose /tmp/swesmith_bug.patch", "rm -f -- tests/test_mod.py 'tests/b c.py'"]
+def test_hidden_files_and_their_pyc_are_deleted(tmp_path, value):
+    repo = _repo(tmp_path)
+    commands, warnings = _run(tmp_path, {"instance_id": "x", "test_files_to_hide": value}, repo)
+    assert commands[0] == "git apply --verbose /tmp/swesmith_bug.patch"
+    assert not (repo / "tests" / "test_mod.py").exists()
+    assert not (repo / "tests" / "b c.py").exists()
+    # Review: a hidden test's compiled .pyc still held its assertions.
+    assert sorted(p.name for p in (repo / "tests" / "__pycache__").iterdir()) == ["keep.cpython-311.pyc"]
+    assert (repo / "tests" / "keep.py").exists() and (repo / "src" / "mod.py").exists()
     assert warnings == []
 
 
 def test_files_the_bug_patch_touches_and_unsafe_paths_are_kept(tmp_path):
+    repo = _repo(tmp_path)
     value = ["src/mod.py", "/etc/passwd", "../x.py", ".git/config", "tests/test_mod.py"]
-    commands, _ = _run(tmp_path, {"instance_id": "x", "test_files_to_hide": value})
-    assert commands[-1] == "rm -f -- tests/test_mod.py"
+    _run(tmp_path, {"instance_id": "x", "test_files_to_hide": value}, repo)
+    assert (repo / "src" / "mod.py").exists()
+    assert not (repo / "tests" / "test_mod.py").exists()
 
 
-@pytest.mark.parametrize("instance", [{"instance_id": "x"}, {"instance_id": "x", "test_files_to_hide": float("nan")}])
-def test_missing_list_hides_nothing_and_warns(tmp_path, instance):
-    commands, warnings = _run(tmp_path, instance)
+def test_directories_and_dot_are_skipped_without_failing(tmp_path):
+    # Review: `.` or a directory in the list made `rm -f` fail and killed the agent's rollout.
+    repo = _repo(tmp_path)
+    value = [".", "./", "tests/data", "tests/data/", "./tests/test_mod.py", "tests/missing.py"]
+    commands, _ = _run(tmp_path, {"instance_id": "x", "test_files_to_hide": value}, repo)
+    assert (repo / "tests" / "data" / "x.json").exists()
+    assert not (repo / "tests" / "test_mod.py").exists()
+    assert len(commands) == 2
+
+
+@pytest.mark.parametrize(
+    "instance",
+    [
+        {"instance_id": "x"},
+        {"instance_id": "x", "test_files_to_hide": None},
+        {"instance_id": "x", "test_files_to_hide": float("nan")},
+        {"instance_id": "x", "test_files_to_hide": {"a": 1}},
+        {"instance_id": "x", "test_files_to_hide": "not json"},
+    ],
+)
+def test_missing_or_malformed_list_hides_nothing_and_warns(tmp_path, instance):
+    repo = _repo(tmp_path)
+    commands, warnings = _run(tmp_path, instance, repo)
     assert commands == ["git apply --verbose /tmp/swesmith_bug.patch"]
     assert len(warnings) == 1
+    assert (repo / "tests" / "test_mod.py").exists()
 
 
 def test_empty_list_hides_nothing_quietly(tmp_path):

@@ -51,25 +51,45 @@ NEW = (
         if hasattr(_hide, 'tolist'):  # list columns come back from pandas as numpy arrays
             _hide = _hide.tolist()
         if isinstance(_hide, str):
-            _hide = _swesmith_json.loads(_hide) if _hide.strip() else []
-        if not isinstance(_hide, (list, tuple)):  # key missing (older data) or NaN
+            try:
+                _hide = _swesmith_json.loads(_hide) if _hide.strip() else []
+            except ValueError:
+                _hide = None
+        if not isinstance(_hide, (list, tuple)):  # missing (older data), null, NaN, a dict, bad JSON
             logger.warning(f'SWE-smith instance {instance["instance_id"]} has no test_files_to_hide: F2P tests stay visible')
             _hide = []
         _bug_files = set()
         for _a_path, _b_path in _swesmith_re.findall(r'^diff --git a/(\\S+) b/(\\S+)', bug_patch, _swesmith_re.M):
             _bug_files.update((_a_path, _b_path))
-        _hide = [
-            p
-            for p in _hide
-            if isinstance(p, str)
-            and p
-            and not p.startswith('/')
-            and '..' not in p.split('/')
-            and '.git' not in p.split('/')
-            and p not in _bug_files
-        ]
-        if _hide:
-            action = CmdRunAction(command='rm -f -- ' + ' '.join(_swesmith_shlex.quote(p) for p in _hide))
+        # Same rules as swesmith_eval_driver.py: repo-relative, no `..` or `.git`, not `.` itself,
+        # never a file the bug patch touches.
+        _safe = []
+        for p in _hide:
+            if not isinstance(p, str) or p.startswith('/'):
+                continue
+            _parts = [x for x in p.split('/') if x not in ('', '.')]
+            if not _parts or '..' in _parts or '.git' in _parts:
+                continue
+            _path = '/'.join(_parts)
+            if _path not in _bug_files and _path not in _safe:
+                _safe.append(_path)
+        if _safe:
+            # Regular files and links only: a directory in the list is skipped, as the eval driver
+            # skips it. A hidden Python test's compiled .pyc would still hold its assertions.
+            _lines = []
+            for _path in _safe:
+                _q = _swesmith_shlex.quote(_path)
+                _lines.append(f'if [ -f {_q} ] || [ -L {_q} ]; then rm -f -- {_q}; fi')
+                if _path.endswith('.py'):
+                    _dir, _, _name = _path.rpartition('/')
+                    _stem = _name[: -len('.py')]
+                    _prefix = f'{_dir}/' if _dir else ''
+                    _lines.append(
+                        'rm -f -- '
+                        + _swesmith_shlex.quote(f'{_prefix}__pycache__/{_stem}.') + '*.pyc '
+                        + _swesmith_shlex.quote(f'{_prefix}{_stem}.pyc')
+                    )
+            action = CmdRunAction(command='\\n'.join(_lines) + '\\ntrue')
             action.set_hard_timeout(600)
             logger.info(action, extra={'msg_type': 'ACTION'})
             obs = runtime.run_action(action)
