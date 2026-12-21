@@ -112,8 +112,9 @@ class BraveSearchResourcesServerConfig(BaseResourcesServerConfig):
     # Only used when brave_mcp_base_url is None (local spawn). --offline: `npx -y` alone
     # still hits the npm registry even when the package is already cached (confirmed --
     # it hangs against a blocked network) -- --offline forces cache-only resolution,
-    # required on air-gapped compute nodes. scripts/presync_baremetal_extras.sbatch
-    # warms that cache from a network-enabled node beforehand.
+    # required on air-gapped compute nodes. In the outer repo (domyn-rl), scripts/presync.sbatch
+    # (step 4, scripts/prepare-env/setup_node_brave_search.sh) warms that cache from a
+    # network-enabled node beforehand.
     # Pinned: adding `web` to `result_filter` and returning validation errors as text were
     # checked on v2.2.0 only. The cache warm-up must fetch the same version, or --offline
     # cannot resolve it.
@@ -810,7 +811,8 @@ class BraveSearchResourcesServer(SimpleResourcesServer):
         # session connect worked, but the server's own outbound call to Brave's API
         # failed with "fetch failed" until this hook patched in a ProxyAgent. No-ops if
         # no proxy env var is set. See proxy-hook.cjs and its sibling node_modules/undici
-        # (installed by scripts/presync_baremetal_extras.sbatch in the outer repo).
+        # (installed by scripts/prepare-env/setup_node_brave_search.sh, run by
+        # scripts/presync.sbatch in the outer repo).
         hook_path = Path(__file__).parent / "proxy-hook.cjs"
         node_options = f"--require {hook_path}"
         if env.get("NODE_OPTIONS"):

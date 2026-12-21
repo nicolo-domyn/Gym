@@ -31,6 +31,7 @@ from resources_servers.reasoning_gym.app import (
     ReasoningGymResourcesServer,
     ReasoningGymResourcesServerConfig,
     ReasoningGymVerifyRequest,
+    _score_answer_fn,
 )
 
 
@@ -579,6 +580,22 @@ class TestScoring:
                 self._server(), task_name, [_message(f"<answer>{answer}</answer>")], entry
             )
             assert result.reward == reward, answer
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("task_name", ["arc_agi", "rearc"])
+    async def test_scorer_is_built_once_and_shared_across_entries(self, task_name) -> None:
+        """[2026-12-21] The library scorer is cached per task (arc_agi reloads its whole dataset
+        to build one); the shared instance must still grade each entry on its own oracle."""
+        assert _score_answer_fn(task_name) is _score_answer_fn(task_name)
+        entries = [json.loads(json.dumps(self._entry(task_name, seed=seed))) for seed in (1, 2)]
+        assert entries[0]["answer"] != entries[1]["answer"]
+        for own, other in (entries, entries[::-1]):
+            for answer, reward in ((own["answer"], 1.0), (other["answer"], 0.0)):
+                result, _ = await self._verify(
+                    self._server(), task_name, [_message(f"<answer>{answer}</answer>")], own
+                )
+                assert result.reward == reward, answer
+
 
 class TestProxyTimeoutConfig:
     """[CUSTOM-REASONING-GYM-TIMEOUT 2026-11-27]"""
