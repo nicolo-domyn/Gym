@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import csv
+import html
 import io
 import json
 import re
@@ -141,6 +142,66 @@ def prompt_forbids_code_fence(responses_create_params: Any) -> bool:
     return False
 
 
+def prompt_text(responses_create_params: Any) -> str:
+    """All message text of the prompt (system, user and earlier assistant turns), joined."""
+    messages = (responses_create_params or {}).get("input") or []
+    if isinstance(messages, str):
+        return messages
+    texts = []
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, str):
+            texts.append(content)
+        else:
+            texts.extend(part.get("text") or "" for part in content or [] if isinstance(part, dict))
+    return "\n".join(texts)
+
+
+# [CUSTOM] grounded_identifiers (2026-12-21 code+IF rollout audit). The verifier checks the schema only, so a value
+# the document never gives scores like a correct one: in 10% of rewarded extraction answers the model invented an
+# email, URL or phone number (jamie.chen@example.com, +15551234567) for an optional field it could have left out.
+_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+_URL_RE = re.compile(r"(?:https?://|www\.)[^\s\"'<>\]\[(){},|]+", re.IGNORECASE)
+# A phone number is only recognised next to a phone-like key, in any format (JSON, YAML, XML, TOML).
+_PHONE_RE = re.compile(
+    r"(?:phone|mobile|tel|telephone|fax)\w*[\"'>]?\s*[:=]?\s*[\"']?(\+?\d[\d\s().-]{5,}\d)", re.IGNORECASE
+)
+_DIGIT_RUN_RE = re.compile(r"\+?\d[\d\s().-]{5,}\d")
+# Tasks whose answer is meant to be made up.
+_INVENTED_ANSWER_PROBLEM_TYPES = frozenset({"schema_only"})
+
+
+def _url_key(url: str) -> str:
+    url = url.lower().rstrip(".,;:/")
+    url = re.sub(r"^https?://", "", url)
+    return url[4:] if url.startswith("www.") else url
+
+
+def ungrounded_identifiers(answer: str, prompt: str) -> List[str]:
+    """Emails, URLs and phone numbers in the answer that the prompt does not contain.
+
+    Emails compare case-insensitively; URLs without scheme, "www." and trailing "/"; phone numbers by digits, where
+    one may extend the other by a prefix (a country code) as long as 7+ digits are shared."""
+    answer = html.unescape(answer)
+    prompt_lower = prompt.lower()
+    prompt_urls = re.sub(r"https?://", "", prompt_lower).replace("www.", "")
+    prompt_digit_runs = [re.sub(r"\D", "", run) for run in _DIGIT_RUN_RE.findall(prompt)]
+    missing = []
+    for email in _EMAIL_RE.findall(answer):
+        if email.lower().rstrip(".") not in prompt_lower:
+            missing.append(email)
+    for url in _URL_RE.findall(answer):
+        if _url_key(url) not in prompt_urls:
+            missing.append(url)
+    for phone in _PHONE_RE.findall(answer):
+        digits = re.sub(r"\D", "", phone)
+        if len(digits) < 7:
+            continue
+        if not any(digits.endswith(run) or run.endswith(digits) for run in prompt_digit_runs if len(run) >= 7):
+            missing.append(phone.strip())
+    return missing
+
+
 class StructuredOutputsResourcesServerConfig(BaseResourcesServerConfig):
     xml_coerce_types: bool = True
     # [CUSTOM] Fixes from the 2026-12 code+IF environment audit. honor_nullable and yaml_core_schema are on by default
@@ -158,6 +219,9 @@ class StructuredOutputsResourcesServerConfig(BaseResourcesServerConfig):
     # yaml_core_schema: parse YAML with YAML 1.2 core rules. yaml.safe_load is YAML 1.1: an unquoted date
     # becomes a date object, `15:00` the integer 900 and `yes` a boolean, so `type: string` fails.
     yaml_core_schema: bool = True
+    # grounded_identifiers: an otherwise valid answer fails if it holds an email, URL or phone number that the prompt
+    # does not contain (see ungrounded_identifiers), except on tasks that ask for made-up data (schema_only).
+    grounded_identifiers: bool = True
 
 
 class SchemaType(StrEnum):
@@ -337,6 +401,10 @@ class StructuredOutputsResourcesServer(SimpleResourcesServer):
                 )
 
             reward, error_type, error_message = self.evaluate_structured_object_response(schema_str, response_obj)
+            if reward > 0:
+                reward, error_type, error_message = self.check_grounding(
+                    body, json.dumps(response_obj, ensure_ascii=False), reward, error_type, error_message
+                )
             return StructuredOutputsVerifyResponse(
                 **body.model_dump(), reward=reward, error_type=error_type, error_message=error_message
             )
@@ -362,11 +430,33 @@ class StructuredOutputsResourcesServer(SimpleResourcesServer):
         reward, error_type, error_message = self.evaluate_structured_output_response(
             schema_type, schema_str, response_text, code_block=code_block
         )
+        if reward > 0:
+            reward, error_type, error_message = self.check_grounding(
+                body, response_text, reward, error_type, error_message
+            )
         return StructuredOutputsVerifyResponse(
             **body.model_dump(), reward=reward, error_type=error_type, error_message=error_message
         )
 
     # ----- Helpers ----- #
+    def check_grounding(
+        self,
+        body: StructuredOutputsVerifyRequest,
+        answer: str,
+        reward: float,
+        error_type: Optional[str],
+        error_message: Optional[str],
+    ) -> Tuple[float, Optional[str], Optional[str]]:
+        """[CUSTOM] grounded_identifiers: 0 for a schema-valid answer holding identifiers the prompt never gives."""
+        if not self.config.grounded_identifiers or body.problem_type in _INVENTED_ANSWER_PROBLEM_TYPES:
+            return reward, error_type, error_message
+        params = body.responses_create_params
+        params = params.model_dump() if hasattr(params, "model_dump") else params
+        missing = ungrounded_identifiers(answer, prompt_text(params))
+        if missing:
+            return 0.0, "ungrounded_identifier", f"Not in the prompt: {', '.join(missing[:5])}"[:200]
+        return reward, error_type, error_message
+
     def extract_tool_call_payload(
         self, body: StructuredOutputsVerifyRequest
     ) -> Tuple[Optional[Any], Optional[str], Optional[str]]:
