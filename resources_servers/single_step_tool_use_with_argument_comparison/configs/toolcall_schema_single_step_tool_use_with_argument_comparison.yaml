@@ -4,7 +4,7 @@ toolcall_schema_single_step_tool_use_with_argument_comparison_resources_server:
       entrypoint: app.py
       domain: agent
       tool_call_comparator_config:
-        word_count_similarity_threshold: 0.1
+        word_count_similarity_threshold: 0.3
       verified: false
       description: General function-calling RL dataset using expert trajectories; behavior cloning to match expert tool calls per step.
 toolcall_schema_single_step_tool_use_with_argument_comparison_agent:
