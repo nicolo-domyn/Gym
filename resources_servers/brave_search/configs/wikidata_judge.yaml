@@ -11,16 +11,16 @@ wikidata_judge:
       entrypoint: app.py
       judge_model_server:
         type: responses_api_models
-        name: policy_model
+        name: policy_model_judge
       # [CUSTOM-WIKIDATA-JUDGE 2026-12-15] Greedy judge with an output cap.
       # - temperature 0.0: the same answer gets the same verdict more often (a replay of 3,344
       #   training rollouts: two verdicts on one rollout disagree 5.2% of the time at
       #   temperature 1.0 and 1.8% at 0.0; the mean reward does not move).
-      # - metadata.extra_body.allow_off_policy_sampling: the judge shares `policy_model` with
-      #   the rollouts, and the NeMo-RL server rejects a temperature other than the training
-      #   one unless the request sets this flag. It needs a NeMo-RL that knows the flag
-      #   (nemo_rl/models/generation/vllm/vllm_worker_async.py, _apply_request_sampling_params);
-      #   an older one fails every judge request. A plain vLLM server ignores the field.
+      # - judge_model_server policy_model_judge: a copy of `policy_model` whose requests carry
+      #   `allow_off_policy_sampling: true`. The NeMo-RL server rejects a temperature other than
+      #   the training one unless the request sets this flag; rollouts stay on `policy_model`.
+      #   It needs a NeMo-RL that knows the flag (vllm_worker_async.py,
+      #   _apply_request_sampling_params); an older one fails every judge request.
       # - max_output_tokens: greedy decoding ends in a repetition loop in about 0.3% of judge
       #   calls. Without a cap such a call runs to the context limit. 99% of verdicts take
       #   fewer than 2,200 tokens. A cut-off call has no verdict label and scores 0.
@@ -28,8 +28,6 @@ wikidata_judge:
         input: []
         temperature: 0.0
         max_output_tokens: 4096
-        metadata:
-          extra_body: '{"allow_off_policy_sampling": true}'
       judge_prompt_template_fpath: prompt_templates/wikidata_judge.txt
       judge_endpoint_max_concurrency: 64
       judge_system_message: null

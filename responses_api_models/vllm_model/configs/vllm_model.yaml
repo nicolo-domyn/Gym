@@ -11,3 +11,6 @@ policy_model:
       chat_template_kwargs: null
       extra_body: null
       default_headers: {}
+
+policy_model_judge:
+  _copy: policy_model

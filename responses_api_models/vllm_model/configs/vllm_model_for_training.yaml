@@ -7,3 +7,10 @@ policy_model:
       model: ${policy_model_name}
       return_token_id_information: true
       uses_reasoning_parser: true
+
+policy_model_judge:
+  _copy: policy_model
+  responses_api_models:
+    vllm_model:
+      return_token_id_information: false
+      extra_body: {allow_off_policy_sampling: true}
