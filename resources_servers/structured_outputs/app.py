@@ -406,6 +406,21 @@ class StructuredOutputsResourcesServer(SimpleResourcesServer):
         if body.tool_payload_key:
             if not isinstance(parsed_arguments, dict) or body.tool_payload_key not in parsed_arguments:
                 return None, "missing_tool_payload_key", f"Missing tool payload key: {body.tool_payload_key}"
+            # [CUSTOM] The payload key is the only argument a correct call fills: in wrapper and union tools it
+            # is the only property, and in single_tool_multi_key tools the other keys are distractor schemas.
+            # Filling them too (hedging across every branch) used to pass, since only the payload was checked
+            # (2026-12-21 code+IF rollout audit). Empty values (null, {}, [], "") are tolerated.
+            extra_keys = sorted(
+                key
+                for key, value in parsed_arguments.items()
+                if key != body.tool_payload_key and value not in (None, {}, [], "")
+            )
+            if extra_keys:
+                return (
+                    None,
+                    "extra_tool_payload_keys",
+                    f"Only '{body.tool_payload_key}' may be filled, got also: {', '.join(extra_keys)}"[:200],
+                )
             return parsed_arguments[body.tool_payload_key], None, None
 
         return parsed_arguments, None, None
