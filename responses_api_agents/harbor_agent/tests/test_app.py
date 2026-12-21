@@ -994,6 +994,10 @@ class TestInfraFailureReason:
             "  Installing: numpy==1.21.0\nWarning: Failed to install scipy\nRunning pytest...\n",
             # Disk full is no longer a marker.
             "Running pytest...\nOSError: [Errno 28] No space left on device\n",
+            # A stdlib module: pip cannot install it, but the tests have it.
+            "  Installing: json\nWarning: Failed to install json\nRunning pytest...\n",
+            # The hardened runner found it in the image.
+            "  Installing: json\nNote: json is already available, not installed\nRunning pytest...\n",
         ],
     )
     def test_only_the_runners_own_install_failure_masks(self, stdout: str) -> None:

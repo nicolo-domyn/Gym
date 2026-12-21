@@ -73,7 +73,7 @@ class TestScratchWorkdir:
     def test_workdir_on_scratch(self, tmp_path: Path) -> None:
         env = _exec_env(tmp_path, "/app", scratch_workdir=True)
         args = SingularityEnvironment._singularity_exec_args(env)
-        assert _scratch_paths(args) == ["/tmp", _CONTAINER_HOME, "/app"]
+        assert _scratch_paths(args) == ["/tmp", _CONTAINER_HOME, "/tests", "/app"]
         assert args[args.index("-W") + 1] == str(env._scratch_dir)
 
     def test_new_scratch_dir_replaces_the_old_one(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -97,16 +97,17 @@ class TestScratchWorkdir:
 
     def test_off_by_default_in_overlay(self, tmp_path: Path) -> None:
         args = SingularityEnvironment._singularity_exec_args(_exec_env(tmp_path, "/app", scratch_workdir=False))
-        assert "/app" not in _scratch_paths(args)
+        assert _scratch_paths(args) == ["/tmp", _CONTAINER_HOME, "/tests"]
 
     @pytest.mark.parametrize("workdir", ["/", "/tmp", "/tmp/work", "/root", "/root/project"])
     def test_root_or_already_on_scratch(self, tmp_path: Path, workdir: str) -> None:
         env = _exec_env(tmp_path, workdir, scratch_workdir=True, fakeroot=True)
-        assert _scratch_paths(SingularityEnvironment._singularity_exec_args(env)) == ["/tmp", "/root"]
+        assert _scratch_paths(SingularityEnvironment._singularity_exec_args(env)) == ["/tmp", "/root", "/tests"]
 
     def test_workdir_under_neutral_home(self, tmp_path: Path) -> None:
         env = _exec_env(tmp_path, f"{_CONTAINER_HOME}/project", scratch_workdir=True)
-        assert _scratch_paths(SingularityEnvironment._singularity_exec_args(env)) == ["/tmp", _CONTAINER_HOME]
+        args = SingularityEnvironment._singularity_exec_args(env)
+        assert _scratch_paths(args) == ["/tmp", _CONTAINER_HOME, "/tests"]
 
 
 def _binds(args: list[str]) -> dict[str, str]:

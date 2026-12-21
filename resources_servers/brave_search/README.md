@@ -29,8 +29,19 @@ Multiple Choice Question Answering (MCQA) tasks in the STEM domain, filtered for
 with Qwen3-32B so samples are not easily answerable without external search assistance.
 
 ### Environment Tools
-- **search**: Calls the Brave MCP server's `brave_web_search` tool and returns up to
-  `max_results` (default 10) results.
+- **search**: Calls the Brave MCP server's `brave_web_search` tool. Besides `query`, the
+  parameters of that tool that the model sets are forwarded (`count`, `country`,
+  `search_lang`, `ui_lang`, `offset`, `safesearch`, `freshness`, `text_decorations`,
+  `spellcheck`, `result_filter`, `goggles`, `units`, `extra_snippets`, `summary`); unknown ones
+  are ignored. The MCP server validates the values, and an invalid one comes back to the model
+  as an `Error: ...` result. Without `count`, `max_results` (default 10) results are returned;
+  `count` is capped at `max_count` (default 20, Brave's own limit), and `web` is added to a
+  `result_filter` without it (the MCP server answers "No web results found" otherwise). A
+  `result_filter` that is not a list (`web`, `news, web`, `{"web": true}`, as the tool parser
+  leaves it when the text is not a JSON array) is turned into one; an unusable value is dropped
+  and the server's default filter applies. `extra_snippets` needs a
+  Brave plan that includes it, and `summary` only adds a summarizer key, with no tool here to
+  use it.
 - **browse**: Fetches a URL (with `browse_user_agent`, retried once with
   `browse_fallback_user_agent` on a `browse_fallback_statuses` answer; through the proxy when
   enabled) and extracts its text: `trafilatura` for HTML, `pypdf` for PDFs (first
@@ -47,12 +58,23 @@ with Qwen3-32B so samples are not easily answerable without external search assi
   Every request then goes through the proxy, `NO_PROXY` included, and hostnames are left to it,
   which also covers DNS rebinding and does not depend on DNS on the node. Without a proxy, hosts
   are resolved and checked locally, which does not cover DNS rebinding. Brave's MCP server has no
-  page-fetch tool of its own.
+  page-fetch tool of its own. Pages over 10,000 words keep their first and last 5,000 words,
+  as the tool description says, and each kept end is capped at 30,000 characters
+  (`_BROWSE_MAX_CHARS`), so text with few spaces (CJK, minified code, base64) is bounded too.
+  A truncated page is at most about 60k characters (~15k tokens) and `simple_agent` does not
+  cap tool output, so a few long pages can fill the context. To lower the limit, change
+  `_BROWSE_MAX_WORDS` in `app.py` and the tool description in finer-flows together.
 
 ### Verifier
 Extracts the MCQ option from the last balanced `\boxed{...}` of the last assistant message,
 strips LaTeX wrappers (`\text{C}`, `{\rm C}`, extra braces), and checks it against
 `expected_answer`.
+
+Rows with `verifier_type: equivalence_llm_judge` (wikidata free-text answers) are graded by the
+resources server in `verifiers` instead. In `configs/wikidata_judge.yaml` that judge is
+`policy_model`, the model being trained, so the reward depends on the policy's own judgement:
+on the all-staged-v3.1 audit, precision ~95% and recall ~97% (auditor estimate). An external
+judge served alongside the training job is planned.
 
 ## Requirements
 
@@ -69,8 +91,9 @@ The resources server config (`configs/brave_search.yaml`) reads it via
 `ns_tools`'s own `oc.env` precedent elsewhere in this fork).
 
 By default, this server spawns the Brave MCP server itself as a local subprocess
-(`npx -y @brave/brave-search-mcp-server --transport http`) and connects to it over
-streamable-HTTP. `npx` and network access to fetch the package are required wherever the
+(`npx -y @brave/brave-search-mcp-server@2.2.0 --transport http`) and connects to it over
+streamable-HTTP. The version is pinned because the `result_filter` and error handling were
+checked on 2.2.0; warm the npm cache with the same version. `npx` and network access to fetch the package are required wherever the
 resources server process runs.
 
 ### Outbound internet access

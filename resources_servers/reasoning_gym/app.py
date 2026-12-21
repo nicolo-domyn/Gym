@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import functools
 import json
 import logging
 import re
@@ -49,6 +50,11 @@ _PLAIN_DECIMAL_RE = re.compile(r"[+-]?(?:0|[1-9]\d*)(?:\.\d+)?")
 _APPROX_PREFIX_RE = re.compile(r"^(?:≈|~|\\approx)\s*")
 _EXACT_SCORE = 1.0 - 1e-9
 
+# [CUSTOM] get_score_answer_fn builds a new dataset (default config) on every call; for arc_agi that
+# reloads and parses the whole ARC-AGI JSON (~0.16 s, synchronously inside verify). The returned
+# score_answer only reads its arguments, so one instance per task name can be shared.
+_score_answer_fn = functools.cache(reasoning_gym.get_score_answer_fn)
+
 
 # [CUSTOM-REASONING-GYM-SCORING 2026-11-30] Replacements for library scorers that reward
 # answers the model did not earn (PR review):
@@ -63,7 +69,7 @@ def _score_game_of_life_halting(answer: str, entry: Dict[str, Any]) -> float:
 def _score_gsm_symbolic(answer: str, entry: Dict[str, Any]) -> float:
     if not _PLAIN_DECIMAL_RE.fullmatch(answer.strip()):
         return 0.0
-    return reasoning_gym.get_score_answer_fn("gsm_symbolic")(answer=answer.strip(), entry=entry)
+    return _score_answer_fn("gsm_symbolic")(answer=answer.strip(), entry=entry)
 
 
 # The library scorers below pick the answer out of free text and ignore the rest, so a retracted
@@ -127,7 +133,7 @@ def _score_if_only(task_name: str, is_only_answer) -> Any:
         answer = _answer_lines(answer)
         if not is_only_answer(answer, entry):
             return 0.0
-        return reasoning_gym.get_score_answer_fn(task_name)(answer=answer, entry=entry)
+        return _score_answer_fn(task_name)(answer=answer, entry=entry)
 
     return score
 
@@ -164,7 +170,7 @@ def _score_futoshiki(answer: str, entry: Dict[str, Any]) -> float:
     rows = _futoshiki_number_rows(_answer_lines(answer), strict=True)
     if rows and rows == _futoshiki_number_rows(str(entry["answer"]), strict=False):
         return 1.0
-    return reasoning_gym.get_score_answer_fn("futoshiki")(answer=answer, entry=entry)
+    return _score_answer_fn("futoshiki")(answer=answer, entry=entry)
 
 
 def _score_caesar_cipher(answer: str, entry: Dict[str, Any]) -> float:
@@ -172,14 +178,32 @@ def _score_caesar_cipher(answer: str, entry: Dict[str, Any]) -> float:
     oracle = str(entry["answer"]).strip()
     if answer[-1:] in (".", "!", "?") and oracle[-1:] != answer[-1:]:
         answer = answer[:-1].rstrip()
-    return reasoning_gym.get_score_answer_fn("caesar_cipher")(answer=answer, entry=entry)
+    return _score_answer_fn("caesar_cipher")(answer=answer, entry=entry)
 
 
 def _score_codeio(answer: str, entry: Dict[str, Any]) -> float:
-    return reasoning_gym.get_score_answer_fn("codeio")(answer=_answer_lines(answer), entry=entry)
+    return _score_answer_fn("codeio")(answer=_answer_lines(answer), entry=entry)
+
+
+# [CUSTOM-REASONING-GYM-SCORING 2026-12-17] arc_agi and rearc compare the parsed grid, a tuple of
+# tuples, with metadata["output"], which is a list of lists once the row has been through JSON, so
+# no answer could match: every exact grid scored 0.05, i.e. reward 0 (281 of 14,930 ReasoningGym rows
+# in all-staged-v3.1). The oracle grid is turned back into tuples before calling the library.
+def _as_tuples(value: Any) -> Any:
+    return tuple(_as_tuples(item) for item in value) if isinstance(value, (list, tuple)) else value
+
+
+def _score_arc_grid(task_name: str) -> Any:
+    def score(answer: str, entry: Dict[str, Any]) -> float:
+        metadata = {**entry["metadata"], "output": _as_tuples(entry["metadata"]["output"])}
+        return _score_answer_fn(task_name)(answer=answer, entry={**entry, "metadata": metadata})
+
+    return score
 
 
 _SCORER_OVERRIDES = {
+    "arc_agi": _score_arc_grid("arc_agi"),
+    "rearc": _score_arc_grid("rearc"),
     "game_of_life_halting": _score_game_of_life_halting,
     "gsm_symbolic": _score_gsm_symbolic,
     "futoshiki": _score_futoshiki,
@@ -542,7 +566,7 @@ class ReasoningGymResourcesServer(SimpleResourcesServer):
     @staticmethod
     def _score(task_name: str, answer: str, entry: Dict[str, Any]) -> float:
         try:
-            score_fn = _SCORER_OVERRIDES.get(task_name) or reasoning_gym.get_score_answer_fn(task_name)
+            score_fn = _SCORER_OVERRIDES.get(task_name) or _score_answer_fn(task_name)
             return float(score_fn(answer=answer, entry=entry))
         except Exception as e:
             logger.warning(f"Error scoring answer for task {task_name}: {e}")
