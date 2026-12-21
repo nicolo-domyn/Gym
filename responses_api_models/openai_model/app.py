@@ -48,6 +48,13 @@ class SimpleModelServerConfig(BaseResponsesAPIModelConfig):
             "to stay under quota; None = unlimited."
         ),
     )
+    proxy: Optional[str] = Field(
+        default=None,
+        description=(
+            "HTTP proxy for the upstream requests of this server only, such as a judge on an external API "
+            "that the cluster reaches through a forward proxy. None or an empty string = direct connection."
+        ),
+    )
 
 
 class SimpleModelServer(SimpleResponsesAPIModel):
@@ -58,6 +65,7 @@ class SimpleModelServer(SimpleResponsesAPIModel):
             base_url=self.config.openai_base_url,
             api_key=self.config.openai_api_key,
             default_headers=self.config.openai_default_headers,
+            proxy=self.config.proxy or None,
         )
         self._semaphore = (
             asyncio.Semaphore(self.config.max_concurrent_requests)
