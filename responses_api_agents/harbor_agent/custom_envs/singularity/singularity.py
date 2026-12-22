@@ -162,6 +162,8 @@ exit $PYTEST_EXIT
 )
 # [CUSTOM] Written by SingularityEnvironment.stop() into the trial dir, read by harbor_agent/app.py.
 ENVIRONMENT_METRICS_FILENAME = "environment_metrics.json"
+# [CUSTOM] harbor < 0.24's default memory_mb, for tasks that set none (0.24 leaves it None).
+_DEFAULT_MEMORY_MB = 2048
 
 # [CUSTOM] For _harden_test_script: where a shell command starts, then `python`/`python3`.
 _COMMAND_START = r"(?:^|[;&|(!`]|\$\(|\b(?:if|elif|then|else|do|while|until|exec|time)\b)[ \t]*"
@@ -813,6 +815,11 @@ class SingularityEnvironment(BaseEnvironment):
         self._force_pull = singularity_force_pull
         self._singularity_no_mount = singularity_no_mount
         self._workdir_override = workdir
+        # [CUSTOM] harbor >= 0.24 starts a second environment, from a fresh image, to grade a
+        # task whose [verifier] environment_mode is "separate" (session id
+        # "<trial>__verifier__<key>", see Trial._separate_verifier_session_id). Its tests are
+        # not hardened: nothing the agent ran is in that container, only its artifacts.
+        self._is_separate_verifier = "__verifier__" in session_id
 
         super().__init__(
             environment_dir=environment_dir,
@@ -842,7 +849,7 @@ class SingularityEnvironment(BaseEnvironment):
         self._run_dir: Path | None = None
         self._proxy_forwarder: _ProxyForwarder | None = None
 
-        self._memory_limit_bytes = self.task_env_config.memory_mb * 1024 * 1024
+        self._memory_limit_bytes = (self.task_env_config.memory_mb or _DEFAULT_MEMORY_MB) * 1024 * 1024
         self._memory_limit_exceeded: str | None = None
         # [CUSTOM] Processes that existed when the server became ready (Singularity runtime
         # parent, sinit, bootstrap/_hbexec server, anything setup.sh left running). The
@@ -867,7 +874,8 @@ class SingularityEnvironment(BaseEnvironment):
 
     @property
     def can_disable_internet(self) -> bool:
-        # [CUSTOM] With network isolation, allow_internet=false just leaves the proxy out.
+        # [CUSTOM] With network isolation, network_mode="no-network" just leaves the proxy out.
+        # No allowlist support: harbor refuses network_mode="allowlist" tasks.
         return self._network_isolation
 
     @property
@@ -896,13 +904,14 @@ class SingularityEnvironment(BaseEnvironment):
             self.logger.debug(f"Using pre-built .sif image: {sif_path}")
 
     def _resolve_workdir(self) -> str:
-        """Resolve container workdir: kwarg > Dockerfile WORKDIR > default.
+        """Resolve container workdir: kwarg > task.toml workdir > Dockerfile WORKDIR > default.
 
         [CUSTOM] Always absolute and normalized, as it goes to --pwd, --scratch and the
         bootstrap (see _resolve_dockerfile_workdir). A WORKDIR with a variable falls back to /app.
         """
-        if self._workdir_override and self._workdir_override.strip():
-            return posixpath.normpath(posixpath.join("/", self._workdir_override.strip()))
+        for workdir in (self._workdir_override, self.task_env_config.workdir):
+            if workdir and workdir.strip():
+                return posixpath.normpath(posixpath.join("/", workdir.strip()))
         if self._dockerfile_path.exists():
             try:
                 return _resolve_dockerfile_workdir(self._dockerfile_path) or "/app"
@@ -1253,7 +1262,7 @@ class SingularityEnvironment(BaseEnvironment):
         - Proxy: _ProxyForwarder relays a unix socket, bound read-only at
           _CONTAINER_NET_DIR, to the real proxy; the server relays
           127.0.0.1:_PROXY_FORWARDER_PORT to it, and the container's proxy variables point
-          there. Without a proxy, or with allow_internet=false, there is no way out at all.
+          there. Without a proxy, or unless network_mode is "public", there is no way out at all.
         - /etc/hosts is generated (_hosts_file, bound by _identity_args on both paths):
           `localhost` used to be resolved by the cluster DNS, which the container cannot
           reach any more.
@@ -1279,7 +1288,9 @@ class SingularityEnvironment(BaseEnvironment):
             if not (k.startswith("SINGULARITYENV_") and k.removeprefix("SINGULARITYENV_") in _PROXY_ENV_VARS)
         }
         server_args: list[str] = []
-        proxy = _host_proxy(os.environ) if self.task_env_config.allow_internet else None
+        # [CUSTOM] harbor >= 0.24 resolves network_mode (and the deprecated allow_internet,
+        # which it then clears) into the network policy: "public" gets the proxy.
+        proxy = _host_proxy(os.environ) if self._network_is_public else None
         if proxy is not None:
             net_dir = self._run_dir / "net"
             net_dir.mkdir(mode=0o755)
@@ -1290,7 +1301,7 @@ class SingularityEnvironment(BaseEnvironment):
             proxy_forward = f"{_PROXY_FORWARDER_PORT}:{_CONTAINER_NET_DIR}/proxy.sock"
             env["SINGULARITYENV_HARBOR_PROXY_FORWARD"] = proxy_forward
             server_args += ["--proxy-forward", proxy_forward]
-        elif self.task_env_config.allow_internet:
+        elif self._network_is_public:
             self.logger.warning("No proxy in SINGULARITYENV_HTTP(S)_PROXY: the container has no internet access")
 
         await self._new_scratch_dir()
@@ -1368,14 +1379,18 @@ class SingularityEnvironment(BaseEnvironment):
         """
         # Mount task environment/files so setup.sh can run before server (e.g. install Python/uvicorn)
         env_files_dir = self.environment_dir / "files"
-        bind_mounts = [
-            "-B",
-            f"{self._staging_dir}:/staging",
-            "-B",
-            f"{self.trial_paths.verifier_dir}:{EnvironmentPaths.verifier_dir}",
-            "-B",
-            f"{self.trial_paths.agent_dir}:{EnvironmentPaths.agent_dir}",
+        bind_mounts = ["-B", f"{self._staging_dir}:/staging"]
+        # [CUSTOM] harbor >= 0.24 passes the log mounts: /logs/verifier, /logs/agent and
+        # /logs/artifacts for the agent's container (it reads artifacts from the host dir of a
+        # mounted environment instead of downloading them), only /logs/verifier for a separate
+        # verifier's, which gets the artifacts uploaded. Without any (a direct construction),
+        # the two mounts of harbor < 0.24.
+        mounts = [m for m in self._mounts if m.get("type") == "bind"] or [
+            {"source": str(self.trial_paths.verifier_dir), "target": str(EnvironmentPaths.verifier_dir)},
+            {"source": str(self.trial_paths.agent_dir), "target": str(EnvironmentPaths.agent_dir)},
         ]
+        for mount in mounts:
+            bind_mounts += ["-B", f"{mount['source']}:{mount['target']}{':ro' if mount.get('read_only') else ''}"]
         if env_files_dir.exists():
             bind_mounts.extend(["-B", f"{env_files_dir}:/staging/env_files:ro"])
         # --no-mount: default home,tmp,bind-paths so host $HOME is not mounted
@@ -1728,6 +1743,9 @@ class SingularityEnvironment(BaseEnvironment):
         # Start the FastAPI server
         await self._start_server()
         await self._check_pid_namespace()
+        # [CUSTOM] harbor >= 0.24: a task with a docker_image and no Dockerfile gets its
+        # environment/ (e.g. UltraTerminal knowledge-work inputs) copied into the workdir.
+        await self._upload_environment_dir_after_start()
 
     async def _check_pid_namespace(self) -> None:
         """[CUSTOM] Fail if the container shares the host's PID namespace.
@@ -1813,11 +1831,14 @@ class SingularityEnvironment(BaseEnvironment):
         # [CUSTOM] Per-trial environment metrics for harbor_agent/app.py. Written here because
         # harbor calls stop() after the verifier, so kills in both phases count, and into the
         # trial dir itself, which is not mounted in the container (the agent cannot edit it).
+        # A separate verifier's environment stops too: its kills are added to the agent's.
+        metrics_path = self.trial_paths.trial_dir / ENVIRONMENT_METRICS_FILENAME
         try:
-            (self.trial_paths.trial_dir / ENVIRONMENT_METRICS_FILENAME).write_text(
-                json.dumps({"memory_process_kills": len(self._memory_kills)})
-            )
-        except OSError as e:
+            kills = len(self._memory_kills)
+            if metrics_path.exists():
+                kills += json.loads(metrics_path.read_text()).get("memory_process_kills", 0)
+            metrics_path.write_text(json.dumps({"memory_process_kills": kills}))
+        except (OSError, ValueError) as e:
             self.logger.warning(f"Could not write {ENVIRONMENT_METRICS_FILENAME}: {e}")
 
         # Note: We don't delete .sif files as they can be reused
@@ -1830,8 +1851,13 @@ class SingularityEnvironment(BaseEnvironment):
         cwd: str | None = None,
         env: dict[str, str] | None = None,
         timeout_sec: int | None = None,
+        user: str | int | None = None,
     ) -> ExecResult:
-        """Execute a command in the Singularity container via HTTP."""
+        """Execute a command in the Singularity container via HTTP.
+
+        [CUSTOM] `user` (harbor >= 0.24, e.g. a task's [verifier] user = "root") is ignored:
+        every command runs as the container's single user (see singularity_fakeroot).
+        """
         if not self._http_client:
             raise RuntimeError("Singularity environment not started")
 
@@ -2004,6 +2030,8 @@ class SingularityEnvironment(BaseEnvironment):
         content = test_sh.read_bytes()
         if hashlib.sha256(content).hexdigest() in _KNOWN_TEST_RUNNERS_SHA256:
             hardened = _HARDENED_TEST_RUNNER
+        elif getattr(self, "_is_separate_verifier", False):
+            return  # a fresh container: nothing the agent wrote is there
         else:
             # [CUSTOM] Any other test.sh run in the agent's container: its Python calls.
             hardened = _harden_test_script(content.decode(errors="replace"))

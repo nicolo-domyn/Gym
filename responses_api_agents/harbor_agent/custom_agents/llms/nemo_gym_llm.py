@@ -92,8 +92,8 @@ class NemoGymLLM(BaseLLM):
         self._http_client: httpx.AsyncClient | None = None
         # [CUSTOM 2026-10-07] BaseLLM never sets self._logger -- the two pre-existing
         # call sites below (get_model_context_limit/get_model_output_limit) were latent
-        # AttributeErrors on their fallback path. `logger`, when passed, is the real
-        # per-trial logger Terminus2NemoGym pulled out of its own **kwargs (see there) --
+        # AttributeErrors on their fallback path. `logger`, when passed, is Terminus2NemoGym's
+        # own logger, a child of the per-trial logger (see Terminus2NemoGym._init_llm) --
         # a child of it lands in the same job.log FileHandler at the same DEBUG-enabled
         # level as everything else in the trial. Falls back to a standalone module logger
         # (not captured anywhere useful without a handler) for construction outside a real

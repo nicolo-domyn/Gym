@@ -45,12 +45,15 @@ from responses_api_agents.harbor_agent.custom_envs.singularity.singularity impor
 )
 
 
-def _exec_env(tmp_path: Path, workdir: str, scratch_workdir: bool, fakeroot: bool = False) -> SimpleNamespace:
+def _exec_env(
+    tmp_path: Path, workdir: str, scratch_workdir: bool, fakeroot: bool = False, mounts: list | None = None
+) -> SimpleNamespace:
     """The attributes _singularity_exec_args reads, for a container that is never started."""
     trial = tmp_path / "trial"
     env = SimpleNamespace(
         environment_dir=tmp_path / "environment",
         trial_paths=SimpleNamespace(verifier_dir=trial / "verifier", agent_dir=trial / "agent"),
+        _mounts=mounts or [],
         _staging_dir=tmp_path / "staging",
         _identity_dir=tmp_path / "identity",
         _singularity_no_mount=None,
@@ -67,6 +70,44 @@ def _exec_env(tmp_path: Path, workdir: str, scratch_workdir: bool, fakeroot: boo
 def _scratch_paths(args: list[str]) -> list[str]:
     """The container paths given to --scratch."""
     return [args[i + 1] for i, a in enumerate(args) if a == "--scratch"]
+
+
+def _bind_options(args: list[str]) -> list[str]:
+    """The -B host:container pairs, without the staging directory."""
+    return [args[i + 1] for i, a in enumerate(args) if a == "-B" and not args[i + 1].endswith(":/staging")]
+
+
+class TestLogMounts:
+    """The /logs mounts come from harbor (>= 0.24): the agent's container and a separate verifier's differ."""
+
+    def test_agent_container_gets_harbor_mounts(self, tmp_path: Path) -> None:
+        mounts = [
+            {"type": "bind", "source": "/h/verifier", "target": "/logs/verifier", "bind": {"selinux": "z"}},
+            {"type": "bind", "source": "/h/agent", "target": "/logs/agent"},
+            {"type": "bind", "source": "/h/artifacts/logs/artifacts", "target": "/logs/artifacts"},
+            {"type": "volume", "source": "cache", "target": "/cache"},  # not a bind: not mounted
+        ]
+        args = SingularityEnvironment._singularity_exec_args(_exec_env(tmp_path, "/app", False, mounts=mounts))
+        assert [b for b in _bind_options(args) if b.startswith("/h/")] == [
+            "/h/verifier:/logs/verifier",
+            "/h/agent:/logs/agent",
+            "/h/artifacts/logs/artifacts:/logs/artifacts",
+        ]
+
+    def test_separate_verifier_gets_only_its_log_dir(self, tmp_path: Path) -> None:
+        mounts = [{"type": "bind", "source": "/h/verifier", "target": "/logs/verifier", "bind": {"selinux": "z"}}]
+        args = SingularityEnvironment._singularity_exec_args(_exec_env(tmp_path, "/app", False, mounts=mounts))
+        assert [b for b in _bind_options(args) if b.startswith("/h/")] == ["/h/verifier:/logs/verifier"]
+
+    def test_read_only_mount(self, tmp_path: Path) -> None:
+        mounts = [{"type": "bind", "source": "/h/data", "target": "/data", "read_only": True}]
+        args = SingularityEnvironment._singularity_exec_args(_exec_env(tmp_path, "/app", False, mounts=mounts))
+        assert [b for b in _bind_options(args) if b.startswith("/h/")] == ["/h/data:/data:ro"]
+
+    def test_without_harbor_mounts_the_two_log_dirs(self, tmp_path: Path) -> None:
+        args = SingularityEnvironment._singularity_exec_args(_exec_env(tmp_path, "/app", False))
+        trial = tmp_path / "trial"
+        assert _bind_options(args)[:2] == [f"{trial}/verifier:/logs/verifier", f"{trial}/agent:/logs/agent"]
 
 
 class TestScratchWorkdir:
@@ -154,7 +195,7 @@ class TestIdentity:
         with tempfile.TemporaryDirectory(prefix="hbt-", dir="/tmp") as d:
             env = SimpleNamespace(
                 _socket_base=d,
-                task_env_config=SimpleNamespace(allow_internet=False),
+                _network_is_public=False,
                 logger=logging.getLogger("test"),
                 _new_scratch_dir=new_scratch_dir,
                 _singularity_exec_args=lambda: seen["calls"].append("args") or ["--hostname", _CONTAINER_HOSTNAME],
@@ -355,16 +396,37 @@ class TestDockerfileWorkdir:
         path.write_text(f"FROM x\nWORKDIR {value}\n")
         with pytest.raises(ValueError, match="variable"):
             _resolve_dockerfile_workdir(path)
-        env = SimpleNamespace(_workdir_override=None, _dockerfile_path=path, logger=logging.getLogger("test"))
+        env = SimpleNamespace(
+            _workdir_override=None,
+            task_env_config=SimpleNamespace(workdir=None),
+            _dockerfile_path=path,
+            logger=logging.getLogger("test"),
+        )
         assert SingularityEnvironment._resolve_workdir(env) == "/app"
 
     @pytest.mark.parametrize(("override", "expected"), [("/work/", "/work"), ("work", "/work"), (" /w ", "/w")])
     def test_override_is_absolute(self, tmp_path: Path, override: str, expected: str) -> None:
-        env = SimpleNamespace(_workdir_override=override, _dockerfile_path=tmp_path / "none")
+        env = SimpleNamespace(
+            _workdir_override=override,
+            task_env_config=SimpleNamespace(workdir="/task"),
+            _dockerfile_path=tmp_path / "none",
+        )
         assert SingularityEnvironment._resolve_workdir(env) == expected
 
+    def test_task_workdir_before_dockerfile(self, tmp_path: Path) -> None:
+        """A task.toml [environment] workdir (e.g. UltraTerminal's /workspace) beats the Dockerfile's."""
+        (tmp_path / "Dockerfile").write_text("FROM x\nWORKDIR /app\n")
+        env = SimpleNamespace(
+            _workdir_override=None,
+            task_env_config=SimpleNamespace(workdir="workspace/"),
+            _dockerfile_path=tmp_path / "Dockerfile",
+        )
+        assert SingularityEnvironment._resolve_workdir(env) == "/workspace"
+
     def test_no_dockerfile(self, tmp_path: Path) -> None:
-        env = SimpleNamespace(_workdir_override=None, _dockerfile_path=tmp_path / "none")
+        env = SimpleNamespace(
+            _workdir_override=None, task_env_config=SimpleNamespace(workdir=None), _dockerfile_path=tmp_path / "none"
+        )
         assert SingularityEnvironment._resolve_workdir(env) == "/app"
 
 

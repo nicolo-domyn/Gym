@@ -21,14 +21,15 @@ import socket
 import time
 from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
-from harbor.agents.terminus_2.terminus_2 import Terminus2
+from harbor.agents.terminus_2.terminus_2 import Terminus2, Terminus2Options
 from harbor.agents.terminus_2.tmux_session import TmuxSession
 from harbor.environments.base import BaseEnvironment
-from harbor.llms.base import BaseLLM, ContextLengthExceededError
+from harbor.llms.base import BaseLLM, ContextLengthExceededError, LLMBackend
 from harbor.models.agent.context import AgentContext
 from harbor.models.trial.paths import EnvironmentPaths
+from pydantic import Field
 from tenacity import RetryCallState
 
 from responses_api_agents.harbor_agent.custom_agents.llms.nemo_gym_llm import NemoGymLLM
@@ -151,107 +152,92 @@ class _RedactingTmuxSession(TmuxSession):
 def _retry_query_llm(retry_state: RetryCallState) -> bool:
     """[CUSTOM-CONTEXT-FULL] Whether Terminus2NemoGym._query_llm retries a failed call.
 
-    As Terminus2's own retry (every Exception), except ContextLengthExceededError with
-    summarization off: _query_llm then re-raises it, and a retry would send the same prompt,
-    generating up to the rest of the context again for nothing.
+    Every Exception, except ContextLengthExceededError with summarization off: _query_llm
+    then re-raises it, and a retry would send the same prompt, generating up to the rest of
+    the context again for nothing. Terminus2's own retry (harbor v0.24.0) now skips every
+    ContextLengthExceededError, which with summarization on _query_llm handles itself, so the
+    two agree; this one keeps the rule independent of the parent's.
     """
     error = retry_state.outcome.exception() if retry_state.outcome is not None else None
     if not isinstance(error, Exception):
         return False
     agent = retry_state.args[0]
-    return not (isinstance(error, ContextLengthExceededError) and not agent._enable_summarize)
+    return not (isinstance(error, ContextLengthExceededError) and not agent.options.enable_summarize)
+
+
+class Terminus2NemoGymOptions(Terminus2Options):
+    """[CUSTOM] Terminus2's options plus the ones Terminus2NemoGym reads itself.
+
+    Harbor (v0.24.0) checks an agent's kwargs against its options_model and rejects unknown
+    ones, in Job.create (AgentFactory.run_preflight) and again in BaseAgent.__init__.
+    """
+
+    responses_create_params: dict[str, Any] | None = Field(
+        default=None,
+        description="Gym responses_create_params, sent as chat-completions parameters (NemoGymLLM).",
+    )
+    nemo_model_server_timeout_sec: float = Field(
+        default=120.0,
+        description="Timeout in seconds of each request to the NeMo Gym model server.",
+    )
 
 
 class Terminus2NemoGym(Terminus2):
     """Terminus2 variant that uses a NeMo Gym model server-compatible BaseLLM."""
 
-    # [CUSTOM-CONTEXT-FULL] Terminus2._query_llm (harbor 9dddd797b) with _retry_query_llm.
+    options_model = Terminus2NemoGymOptions
+    options: Terminus2NemoGymOptions
+
+    # [CUSTOM-CONTEXT-FULL] Terminus2._query_llm (harbor v0.24.0) with _retry_query_llm.
     _query_llm = Terminus2._query_llm.retry_with(retry=_retry_query_llm)
 
     @staticmethod
     def name() -> str:
         return "terminus-2-nemo-gym"
 
-    def __init__(
+    def _init_llm(
         self,
-        logs_dir: Path,
-        model_name: str | None = None,
-        max_turns: int | None = None,
-        parser_name: str = "json",
-        api_base: str | None = None,
-        temperature: float = 0.7,
-        reasoning_effort: Literal["none", "minimal", "low", "medium", "high", "default"] | None = None,
-        collect_rollout_details: bool = False,
-        session_id: str | None = None,
-        enable_summarize: bool = True,
-        proactive_summarization_threshold: int = 8000,
-        max_thinking_tokens: int | None = None,
-        model_info: dict | None = None,
-        trajectory_config: dict | None = None,
-        tmux_pane_width: int = 160,
-        tmux_pane_height: int = 40,
-        store_all_messages: bool = False,
-        record_terminal_session: bool = True,
-        llm: BaseLLM | None = None,
-        interleaved_thinking: bool = False,
-        responses_create_params: dict[str, Any] | None = None,
-        nemo_model_server_timeout_sec: float = 120.0,
-        *args: Any,
-        **kwargs: Any,
-    ) -> None:
-        if llm is None:
-            if model_name is None:
-                raise ValueError("model_name is required for Terminus2NemoGym")
-            if api_base is None:
-                raise ValueError("api_base is required for Terminus2NemoGym when llm is not provided")
+        llm_backend: LLMBackend | str,
+        model_name: str,
+        temperature: float | None,
+        collect_rollout_details: bool,
+        llm_kwargs: dict[str, Any] | None,
+        api_base: str | None,
+        session_id: str | None,
+        max_thinking_tokens: int | None,
+        reasoning_effort: str | None,
+        model_info: dict[str, Any] | None,
+        use_responses_api: bool,
+    ) -> BaseLLM:
+        """[CUSTOM] A NemoGymLLM in place of the LiteLLM or Tinker backend of Terminus2.
 
-            llm = NemoGymLLM(
-                model_name=model_name,
-                api_base=api_base,
-                collect_rollout_details=collect_rollout_details,
-                model_info=model_info,
-                responses_create_params=responses_create_params,
-                timeout_sec=nemo_model_server_timeout_sec,
-                # [CUSTOM] trial.py's AgentFactory.create_agent_from_config
-                # passes the real per-trial logger (job.log FileHandler, DEBUG level)
-                # as a `logger` kwarg, which lands in **kwargs here since this __init__
-                # doesn't declare it explicitly. super().__init__() below still forwards
-                # it on unchanged (normal self.logger wiring) -- reading it early too just
-                # lets NemoGymLLM's own diagnostic logging land in the same job.log.
-                logger=kwargs.get("logger"),
-            )
-
-        super().__init__(
-            logs_dir=logs_dir,
+        Terminus2.__init__ (harbor v0.24.0) builds its LLM through this method; it no longer
+        takes a ready `llm`. Sampling parameters come from responses_create_params, so the
+        LiteLLM-only arguments (llm_backend, temperature, llm_kwargs, session_id,
+        max_thinking_tokens, reasoning_effort, use_responses_api) are unused, as they were
+        when this agent passed its NemoGymLLM as `llm`.
+        """
+        if api_base is None:
+            raise ValueError("api_base is required for Terminus2NemoGym")
+        return NemoGymLLM(
             model_name=model_name,
-            max_turns=max_turns,
-            parser_name=parser_name,
             api_base=api_base,
-            temperature=temperature,
-            reasoning_effort=reasoning_effort,
             collect_rollout_details=collect_rollout_details,
-            session_id=session_id,
-            enable_summarize=enable_summarize,
-            proactive_summarization_threshold=proactive_summarization_threshold,
-            max_thinking_tokens=max_thinking_tokens,
             model_info=model_info,
-            trajectory_config=trajectory_config,
-            tmux_pane_width=tmux_pane_width,
-            tmux_pane_height=tmux_pane_height,
-            store_all_messages=store_all_messages,
-            record_terminal_session=record_terminal_session,
-            llm=llm,
-            interleaved_thinking=interleaved_thinking,
-            *args,
-            **kwargs,
+            responses_create_params=self.options.responses_create_params,
+            timeout_sec=self.options.nemo_model_server_timeout_sec,
+            # [CUSTOM] The agent's logger, a child of the per-trial logger that trial.py passes
+            # to the agent (job.log FileHandler, DEBUG level): NemoGymLLM's own diagnostic
+            # logging lands in the same job.log.
+            logger=self.logger,
         )
 
     async def setup(self, environment: BaseEnvironment) -> None:
-        """[CUSTOM] Terminus2.setup (harbor 9dddd797b) with a _RedactingTmuxSession.
+        """[CUSTOM] Terminus2.setup (harbor v0.24.0) with a _RedactingTmuxSession.
 
         Same steps as the parent otherwise; a test fails if a harbor bump changes them.
         """
-        if self._record_terminal_session:
+        if self.options.record_terminal_session:
             local_recording_path = environment.trial_paths.agent_dir / "recording.cast"
             remote_recording_path = EnvironmentPaths.agent_dir / "recording.cast"
         else:
@@ -264,8 +250,10 @@ class Terminus2NemoGym(Terminus2):
             logging_path=EnvironmentPaths.agent_dir / "terminus_2.pane",
             local_asciinema_recording_path=local_recording_path,
             remote_asciinema_recording_path=remote_recording_path,
-            pane_width=self._tmux_pane_width,
-            pane_height=self._tmux_pane_height,
+            pane_width=self.options.tmux_pane_width,
+            pane_height=self.options.tmux_pane_height,
+            extra_env=self._extra_env,
+            user=environment.default_user,
         )
         await self._session.start()
 
@@ -300,8 +288,8 @@ class Terminus2NemoGym(Terminus2):
             self.logger.info(f"Agent error: {type(e).__name__}: {e}. Returning history from completed turns.")
         finally:
             # [CUSTOM] Work around laude-institute/harbor bug, fixed upstream in PR #686
-            # (laude-institute/harbor@8c040e1b, 2026-02-13) but absent from our pinned
-            # commit (9dddd797b, 2026-01-27).
+            # (laude-institute/harbor@8c040e1b, 2026-02-13), absent from our former pin
+            # (9dddd797b, 2026-01-27). harbor v0.24.0 includes the fix, so this is now a no-op.
             #
             # The bug: Terminus2.run()'s own finally block reports n_episodes from a local
             # `actual_episodes` var that only gets assigned if _run_agent_loop() returns

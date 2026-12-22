@@ -302,6 +302,12 @@ class TestHardenTestScript:
         _harden(tmp_path)
         assert (tmp_path / "test.sh").read_text() == _harden_test_script(_TMAX_TEST_SH)
 
+    def test_separate_verifier_is_not_hardened(self, tmp_path: Path) -> None:
+        (tmp_path / "test.sh").write_text(_TMAX_TEST_SH)
+        env = SimpleNamespace(logger=logging.getLogger("test"), _fakeroot=False, _is_separate_verifier=True)
+        SingularityEnvironment._harden_verifier_tests(env, tmp_path)
+        assert (tmp_path / "test.sh").read_text() == _TMAX_TEST_SH
+
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
 @pytest.mark.parametrize("hardened", [False, True])
