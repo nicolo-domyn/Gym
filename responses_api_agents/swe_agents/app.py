@@ -396,6 +396,16 @@ class SWEBenchMetrics(BaseModel):
     # against the golden (bug-patch-only) state, i.e. the failure is an infra problem, not
     # something the model's patch caused -- masked rather than scored 0.
     rebuild_infra_suspected: Optional[bool] = None
+    # [CUSTOM-EVAL-INFRA-ERROR 2026-12-18] Set by the eval step when it could not grade the
+    # agent's work for a reason that is not the agent's: "test_patch_apply_failed" (SWE-rebench,
+    # swe-bench-ext: test_patch did not apply on the restored files) or
+    # "model_patch_apply_failed" (SWE-smith: the agent's patch did not apply on the tree it was
+    # diffed from). Masked, not scored 0.
+    eval_infra_error: Optional[str] = None
+    # [CUSTOM-SWESMITH-TEST-FILES 2026-12-18] True when a SWE-smith row carries neither
+    # test_files_to_hide nor test_files_to_restore (data built before they existed): the F2P
+    # tests stayed visible and the agent's test edits were graded as they are.
+    swesmith_test_files_missing: Optional[bool] = None
     # [CUSTOM-SWE-MASK-SAMPLE 2026-11-27] Previously computed as `params.mask_sample`
     # (SWEBenchWrapperInstanceConfig) only -- that field was never part of SWEBenchMetrics
     # or SWEBenchVerifyResponse, so it could never actually reach the HTTP response body;
@@ -1084,6 +1094,253 @@ def _load_rebench_log_parsers(rebench_repo_dir: Path):
                 pass
 
 
+# [CUSTOM-TEST-PATCH-STRICT 2026-12-18] SWE-rebench and swe-bench-ext used to apply test_patch
+# with `git apply --reject ... || true` straight on top of the model patch. If the agent had
+# edited a file test_patch also changes, the conflicting hunks were dropped silently: a hidden
+# test could go missing (false 0) or an agent-edited test could survive (false 1). As the
+# official SWE-bench harness does, every file test_patch touches is now put back to HEAD (the
+# base commit, after the eval script's reset) and test_patch is applied strictly. If it still
+# fails, the eval script skips the tests and the sample is masked (eval_infra_error).
+# swe-bench-ext rows may have no base_commit, or no .git at all, so there HEAD cannot be trusted:
+# the files are put back from a snapshot of their pre-model-patch state instead, kept in a
+# throwaway bare repo that holds only those few files (see _test_patch_snapshot_cmd).
+TEST_PATCH_APPLY_FAILED = "test_patch_apply_failed"
+# No hooks (a failing post-checkout hook fails the checkout), no globs in paths (`t[ab].py`
+# would also reset `ta.py`).
+_SAFE_GIT = "git -c core.hooksPath=/dev/null --literal-pathspecs"
+_TEST_SNAP_GIT = f'GIT_DIR="$TEST_SNAP" GIT_WORK_TREE="$PWD" {_SAFE_GIT}'
+
+
+_C_ESCAPES = {"a": 7, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11, "\\": 92, '"': 34}
+_HUNK_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+
+
+def _diff_path(raw: str, strip: bool, git_style: bool = True) -> Optional[str]:
+    """Path from a `--- a/x` / `+++ b/x` / `rename from x` field: None for /dev/null.
+
+    Decodes git's quoted form (`"caf\\303\\251.py"`: C escapes plus octal bytes). With `strip`,
+    drops the first component as `git apply` does by default (-p1): `a/`/`b/` in a git diff,
+    whatever it is in a plain `diff -u`. Rename and copy fields carry no prefix.
+    """
+    path = raw.rstrip("\n")
+    if path.startswith('"'):
+        end = 1
+        out = bytearray()
+        while end < len(path) and path[end] != '"':
+            c = path[end]
+            if c == "\\" and end + 1 < len(path):
+                octal = path[end + 1 : end + 4]
+                if len(octal) == 3 and all(ch in "01234567" for ch in octal):
+                    out.append(int(octal, 8))
+                    end += 4
+                    continue
+                if path[end + 1] in _C_ESCAPES:
+                    out.append(_C_ESCAPES[path[end + 1]])
+                    end += 2
+                    continue
+            out += c.encode("utf-8")
+            end += 1
+        path = out.decode("utf-8", errors="replace")
+    else:
+        path = path.split("\t", 1)[0].rstrip()
+    if path == "/dev/null" or not path:
+        return None
+    if strip:
+        if git_style:
+            if path.startswith(("a/", "b/")):
+                path = path[2:]
+        else:
+            path = path.split("/", 1)[1] if "/" in path else path
+    return path or None
+
+
+def _test_patch_entries(test_patch: str) -> List[dict]:
+    """One dict per file a unified diff touches: old/new path, its first line, and whether it is a
+    binary change without data ("Binary files a/x and b/y differ"), which no `git apply` can apply.
+
+    Hunks are counted, so a removed line that reads `--- x` is never taken for a file header.
+    Accepts git diffs and plain `diff -u` output (no `diff --git` line).
+    """
+    lines = test_patch.splitlines(keepends=True)
+    entries: List[dict] = []
+    entry: Optional[dict] = None
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        hunk = _HUNK_RE.match(line)
+        if line.startswith("diff --git "):
+            entry = {"git": True, "old": None, "new": None, "seen": False, "binary": False, "data": False}
+            entry["start"] = i
+            entries.append(entry)
+            header = line[len("diff --git ") :].rstrip("\n")
+            parts = header.split(" b/", 1) if not header.startswith('"') else []
+            if len(parts) == 2:
+                entry["header_old"] = _diff_path(parts[0], strip=True)
+                entry["header_new"] = parts[1] or None
+            i += 1
+            continue
+        if entry is not None and hunk:
+            old_left = int(hunk.group(1)) if hunk.group(1) is not None else 1
+            new_left = int(hunk.group(2)) if hunk.group(2) is not None else 1
+            i += 1
+            while i < len(lines) and (old_left > 0 or new_left > 0):
+                body = lines[i]
+                if body.startswith("-"):
+                    old_left -= 1
+                elif body.startswith("+"):
+                    new_left -= 1
+                elif body.startswith("\\"):
+                    pass
+                else:
+                    old_left -= 1
+                    new_left -= 1
+                i += 1
+            continue
+        if line.startswith("--- ") and i + 1 < len(lines) and lines[i + 1].startswith("+++ "):
+            if entry is None or not entry["git"] or entry["seen"]:
+                entry = {"git": False, "old": None, "new": None, "seen": False, "binary": False, "data": False}
+                entry["start"] = i
+                entries.append(entry)
+            entry["old"] = _diff_path(line[4:], strip=True, git_style=entry["git"])
+            entry["new"] = _diff_path(lines[i + 1][4:], strip=True, git_style=entry["git"])
+            entry["seen"] = True
+            i += 2
+            continue
+        if entry is not None:
+            if line.startswith("rename from ") or line.startswith("copy from "):
+                entry["old"] = _diff_path(line.split(" from ", 1)[1], strip=False)
+                entry["seen"] = entry["seen"] or line.startswith("rename")
+            elif line.startswith("rename to ") or line.startswith("copy to "):
+                entry["new"] = _diff_path(line.split(" to ", 1)[1], strip=False)
+                entry["seen"] = True
+            elif line.startswith("new file mode"):
+                entry["created"] = True
+            elif line.startswith("deleted file mode"):
+                entry["deleted"] = True
+            elif line.startswith("Binary files "):
+                entry["binary"] = True
+            elif line.startswith("GIT binary patch"):
+                entry["data"] = True
+        i += 1
+    for entry in entries:
+        if not entry["seen"] and entry["git"]:
+            # Mode-only or binary change: only the `diff --git a/x b/y` header names the files.
+            entry["old"] = None if entry.get("created") else entry.get("header_old")
+            entry["new"] = None if entry.get("deleted") else entry.get("header_new")
+    return entries
+
+
+def _drop_dataless_binary_diffs(test_patch: str) -> str:
+    """test_patch without its "Binary files ... differ" entries, which carry no data.
+
+    A strict `git apply` refuses the whole patch over one of them ("cannot apply binary patch
+    without full index line"); `--reject` used to skip just that file. Skipping it here keeps
+    that behaviour for the binary file while the text files still apply strictly.
+    """
+    entries = _test_patch_entries(test_patch)
+    if not any(e["binary"] and not e["data"] for e in entries):
+        return test_patch
+    lines = test_patch.splitlines(keepends=True)
+    # Each entry runs from its first line to the next entry's; lines before the first are kept.
+    bounds = [e["start"] for e in entries] + [len(lines)]
+    kept = lines[: bounds[0]]
+    for e, end in zip(entries, bounds[1:]):
+        if not (e["binary"] and not e["data"]):
+            kept += lines[e["start"] : end]
+    return "".join(kept)
+
+
+def _test_patch_file_changes(test_patch: str) -> Tuple[List[str], List[str]]:
+    """Split the files a unified diff touches into (restore, remove).
+
+    restore: files the patch expects at their base state (modified, deleted, renamed from).
+    remove: files the patch creates (new, renamed to), which must not exist before it applies.
+    """
+    restore: List[str] = []
+    remove: List[str] = []
+    for entry in _test_patch_entries(test_patch):
+        old, new = entry["old"], entry["new"]
+        if old and old not in restore:
+            restore.append(old)
+        if new and new != old and new not in remove:
+            remove.append(new)
+    return restore, remove
+
+
+def _test_patch_snapshot_cmd(test_patch: str) -> str:
+    """Bash lines, run BEFORE the model patch, that save the files test_patch expects at their
+    base state into a throwaway bare repo ($TEST_SNAP), for _strict_test_patch_apply_cmd(...,
+    from_snapshot=True). Only those files are hashed, never the tree; the repo itself (and its
+    .git, if any) is not touched. Sets TEST_SNAP_RC (0 = saved) and never fails itself.
+    """
+    restore, _ = _test_patch_file_changes(test_patch)
+    quoted = " ".join(shlex.quote(path) for path in restore)
+    return "\n".join(
+        [
+            "TEST_SNAP=/tmp/test_patch_snapshot.$$.git",
+            "TEST_SNAP_FILES=()",
+            f'for p in {quoted}; do if [ -f "$p" ] || [ -L "$p" ]; then TEST_SNAP_FILES+=("$p"); fi; done'
+            if restore
+            else ":",
+            'rm -rf "$TEST_SNAP"',
+            f'if git init -q --bare "$TEST_SNAP" >/dev/null 2>&1 && {{ [ ${{#TEST_SNAP_FILES[@]}} -eq 0 ] || '
+            f'{_TEST_SNAP_GIT} add -f -- "${{TEST_SNAP_FILES[@]}}"; }}; then TEST_SNAP_RC=0; else TEST_SNAP_RC=1; fi',
+        ]
+    )
+
+
+def _strict_test_patch_apply_cmd(
+    test_patch: str, test_patch_path: str, apply_flags: str, from_snapshot: bool = False
+) -> str:
+    """Bash lines that reset what test_patch touches, apply it strictly and set TEST_PATCH_APPLY_RC
+    (0, git apply's exit code, or `snapshot_failed`: compare it as a string).
+
+    Files are put back from HEAD, or with `from_snapshot` from the copy _test_patch_snapshot_cmd
+    saved before the model patch. Uses no `set -e`/`set +e` and never fails itself, so it is safe
+    in scripts with and without errexit. Pass the patch already through _drop_dataless_binary_diffs.
+    """
+    if not test_patch.strip():
+        return "TEST_PATCH_APPLY_RC=0"
+    restore, remove = _test_patch_file_changes(test_patch)
+    apply = f"git apply {apply_flags} {test_patch_path} && TEST_PATCH_APPLY_RC=0 || TEST_PATCH_APPLY_RC=$?"
+    removes = [f"rm -rf -- {shlex.quote(path)} || true" for path in remove]
+    if not from_snapshot:
+        lines = [f"{_SAFE_GIT} checkout -q HEAD -- {shlex.quote(path)} 2>/dev/null || true" for path in restore]
+        return "\n".join(lines + removes + [apply])
+    return "\n".join(
+        [
+            'if [ "$TEST_SNAP_RC" = 0 ] && [ ${#TEST_SNAP_FILES[@]} -gt 0 ]; then',
+            f'  {_TEST_SNAP_GIT} checkout -q -- "${{TEST_SNAP_FILES[@]}}" || TEST_SNAP_RC=1',
+            "fi",
+            *removes,
+            'if [ "$TEST_SNAP_RC" = 0 ]; then',
+            f"  {apply}",
+            "else",
+            "  TEST_PATCH_APPLY_RC=snapshot_failed",
+            "fi",
+            'rm -rf "$TEST_SNAP"',
+        ]
+    )
+
+
+def _test_patch_failed_report(report_path: Path) -> Optional[dict]:
+    """The eval-report entry for a test_patch that did not apply, or None if it applied."""
+    rc_path = report_path.parent / "test_patch_apply_rc"
+    if not rc_path.exists() or rc_path.read_text().strip() == "0":
+        return None
+    rc = rc_path.read_text().strip()
+    return {
+        "resolved": False,
+        "patch_exists": True,
+        "error": (
+            f"test_patch did not apply (git apply exit code {rc})"
+            if rc.isdigit()
+            else f"test_patch not applied: the files it touches could not be reset ({rc})"
+        ),
+        "eval_infra_error": TEST_PATCH_APPLY_FAILED,
+    }
+
+
 class SWERebenchDatasetProcessor(BaseDatasetHarnessProcessor):
     def setup(self) -> Path:
         setup_dir = self.parent_dir / "swe_rebench_setup"
@@ -1141,9 +1398,13 @@ REBENCH_DIR={rebench_dir} \
             f"/{repo_name}" if self.config.problem_info["dataset_name"] == "SWE-rebench-V2" else "/testbed"
         )
 
-        test_patch = instance_dict.get("test_patch", "")
+        # [CUSTOM-TEST-PATCH-STRICT 2026-12-21] Data-less binary entries can never apply.
+        test_patch = _drop_dataless_binary_diffs(instance_dict.get("test_patch", "") or "")
         test_patch_path = self.config.persistent_dir / "test_patch.diff"
         test_patch_path.write_text(test_patch)
+        test_patch_apply_cmd = _strict_test_patch_apply_cmd(
+            test_patch, "/root/test_patch.diff", "--recount --ignore-space-change --whitespace=nowarn"
+        )
 
         fail_to_pass = instance_dict.get("FAIL_TO_PASS", [])
         pass_to_pass = instance_dict.get("PASS_TO_PASS", [])
@@ -1217,8 +1478,16 @@ git apply --reject --recount --ignore-space-change --whitespace=nowarn /tmp/mode
 PATCH_APPLY_RC=$?
 set -e
 
-# Apply test patch
-git apply --reject --recount --ignore-space-change --whitespace=nowarn /root/test_patch.diff || true
+# [CUSTOM-TEST-PATCH-STRICT 2026-12-18] Put back every file test_patch touches, then apply it
+# strictly (was `--reject ... || true`). If it still fails, skip the tests: the sample is masked.
+mkdir -p /trajectories_mount/eval_results
+{test_patch_apply_cmd}
+echo $TEST_PATCH_APPLY_RC > /trajectories_mount/eval_results/test_patch_apply_rc
+if [ "$TEST_PATCH_APPLY_RC" != 0 ]; then
+  echo $PATCH_APPLY_RC > /trajectories_mount/eval_results/patch_apply_rc
+  printf '{{"_test_completed": false}}\\n' > /trajectories_mount/eval_results/report.json
+  exit 0
+fi
 
 {conda_activate_cmd}
 
@@ -1266,6 +1535,14 @@ printf '{{"_test_completed": true, "exit_code": %d}}\\n' $TEST_EXIT \
         patch_successfully_applied = patch_apply_rc_path.exists() and patch_apply_rc_path.read_text().strip() == "0"
 
         instance_id = self.config.instance_id
+
+        # [CUSTOM-TEST-PATCH-STRICT 2026-12-18] test_patch did not apply: no tests ran, mask.
+        failed = _test_patch_failed_report(report_path)
+        if failed is not None:
+            failed["patch_successfully_applied"] = patch_successfully_applied
+            report_path.write_text(json.dumps({instance_id: failed}, indent=2))
+            return
+
         instance_dict = json.loads(self.config.problem_info["instance_dict"])
         install_config = instance_dict.get("install_config", {})
         log_parser_name = install_config.get("log_parser", "")
@@ -1348,12 +1625,22 @@ class SweBenchExtDatasetProcessor(BaseDatasetHarnessProcessor):
 
         base_command = inst.get("test_command", "")
         base_commit = inst.get("base_commit", "")
-        test_patch = inst.get("test_patch", "")
+        # [CUSTOM-TEST-PATCH-STRICT 2026-12-21] Data-less binary entries can never apply.
+        test_patch = _drop_dataless_binary_diffs(inst.get("test_patch", "") or "")
         test_framework = inst.get("test_framework", "")
 
         # Write test patch to persistent_dir (mounted into container)
         test_patch_path = self.config.persistent_dir / "test_patch.diff"
         test_patch_path.write_text(test_patch)
+        # [CUSTOM-TEST-PATCH-STRICT 2026-12-21] No base_commit or no .git: HEAD may not be the
+        # agent's starting tree, so restore from a snapshot taken before the model patch.
+        test_patch_snapshot_cmd = _test_patch_snapshot_cmd(test_patch)
+        test_patch_apply_cmd = _strict_test_patch_apply_cmd(
+            test_patch,
+            "/root/test_patch.diff",
+            "--recount --ignore-space-change --ignore-whitespace",
+            from_snapshot=True,
+        )
 
         # Write eval metadata for host-side postprocessing
         fail_to_pass = inst.get("FAIL_TO_PASS", inst.get("fail_to_pass", []))
@@ -1414,11 +1701,22 @@ cd /testbed 2>/dev/null || cd /workspace/repo 2>/dev/null || cd /app 2>/dev/null
 # Reset to base commit if specified
 {reset_cmd}
 
+# [CUSTOM-TEST-PATCH-STRICT 2026-12-21] Save the files test_patch touches, as they are before the
+# model patch, so they can be put back even without a usable HEAD.
+{test_patch_snapshot_cmd}
+
 # Apply model patch (agent output or golden patch)
 git apply --reject --recount --ignore-space-change --ignore-whitespace /root/patch.diff || true
 
-# Apply test patch (adds/modifies test files)
-git apply --reject --recount --ignore-space-change --ignore-whitespace /root/test_patch.diff || true
+# [CUSTOM-TEST-PATCH-STRICT 2026-12-18] Put back every file test_patch touches (from the snapshot), then apply it
+# strictly (was `--reject ... || true`). If it still fails, skip the tests: the sample is masked.
+mkdir -p /trajectories_mount/eval_results
+{test_patch_apply_cmd}
+echo $TEST_PATCH_APPLY_RC > /trajectories_mount/eval_results/test_patch_apply_rc
+if [ "$TEST_PATCH_APPLY_RC" != 0 ]; then
+  printf '{{"_test_completed": false}}\\n' > /trajectories_mount/eval_results/report.json
+  exit 0
+fi
 
 # Run tests with structured output and capture to log
 mkdir -p /trajectories_mount/eval_results /workspace/test-results
@@ -1458,6 +1756,12 @@ printf '{{"_test_completed": true, "exit_code": %d}}\\n' $TEST_EXIT \
         report_path = Path(report_file)
         test_output_path = report_path.parent / "test_output.log"
         instance_id = self.config.instance_id
+
+        # [CUSTOM-TEST-PATCH-STRICT 2026-12-18] test_patch did not apply: no tests ran, mask.
+        failed = _test_patch_failed_report(report_path)
+        if failed is not None:
+            report_path.write_text(json.dumps({instance_id: failed}, indent=2))
+            return
 
         if not test_output_path.exists():
             report = {
@@ -1533,8 +1837,10 @@ class OpenHandsHarnessProcessor(BaseDatasetHarnessProcessor):
                     # only edit evaluation/ (read from Lustre, not from an image) and are
                     # idempotent, so apply them here too.
                     # [CUSTOM-SWE-AGENT-DEADLINE 2026-12-11] Same for the agent deadline.
+                    # [CUSTOM-SWESMITH-HIDE-TESTS 2026-12-18] And for hiding the F2P test files.
                     for patch_script in (
                         "patch_openhands_swesmith_hide_history.py",
+                        "patch_openhands_swesmith_hide_tests.py",
                         "patch_openhands_agent_deadline.py",
                     ):
                         self._run_setup_command(
@@ -2014,6 +2320,7 @@ def _compute_mask_sample(
     skip_reason: Optional[str] = None,
     rebuild_infra_suspected: Optional[bool] = None,
     agent_soft_stop: Optional[str] = None,
+    eval_infra_error: Optional[str] = None,
 ) -> bool:
     """Decide whether to mask this sample from the GRPO gradient.
 
@@ -2057,6 +2364,8 @@ def _compute_mask_sample(
        the exact marker (rather than "patch is empty") deliberately avoids masking a model
        that legitimately produces an empty patch for other reasons (e.g. correctly deciding
        no change is needed).
+    7) [CUSTOM-EVAL-INFRA-ERROR 2026-12-18] The eval step could not grade the agent's work for
+       a reason that is not the agent's (see SWEBenchMetrics.eval_infra_error).
 
     Extracted as a standalone, fixture-free function so it's directly unit-testable --
     _inner_responses itself needs a real Ray remote call, apptainer command, and OpenHands
@@ -2070,6 +2379,7 @@ def _compute_mask_sample(
         or lost_trajectory
         or bool(rebuild_infra_suspected)
         or skip_reason == "completions_exist_no_result"
+        or bool(eval_infra_error)
     )
 
 
@@ -3595,6 +3905,11 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
             # also failed against the golden (bug-patch-only) state -- see
             # _golden_rebuild_also_fails. Absent for every other dataset/outcome.
             metrics_to_update["rebuild_infra_suspected"] = report[params.instance_id].get("rebuild_infra_suspected")
+            # [CUSTOM-EVAL-INFRA-ERROR 2026-12-18] and [CUSTOM-SWESMITH-TEST-FILES 2026-12-18]
+            metrics_to_update["eval_infra_error"] = report[params.instance_id].get("eval_infra_error")
+            metrics_to_update["swesmith_test_files_missing"] = report[params.instance_id].get(
+                "swesmith_test_files_missing"
+            )
         else:
             metrics_to_update["resolved"] = False
 
@@ -3636,6 +3951,7 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
             # the eval report that was just produced -- persisted_metrics was read from disk
             # before that, so it would never see it (same reasoning as resolved_now above).
             rebuild_infra_suspected=metrics_to_update.get("rebuild_infra_suspected"),
+            eval_infra_error=metrics_to_update.get("eval_infra_error"),
         )
 
         update_metrics(params.metrics_fpath, metrics_to_update)
