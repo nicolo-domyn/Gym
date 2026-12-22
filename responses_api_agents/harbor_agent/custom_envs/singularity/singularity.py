@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import posixpath
+import re
 import shutil
 import signal
 import socket
@@ -161,6 +162,88 @@ exit $PYTEST_EXIT
 )
 # [CUSTOM] Written by SingularityEnvironment.stop() into the trial dir, read by harbor_agent/app.py.
 ENVIRONMENT_METRICS_FILENAME = "environment_metrics.json"
+
+# [CUSTOM] For _harden_test_script: where a shell command starts, then `python`/`python3`.
+_COMMAND_START = r"(?:^|[;&|(!`]|\$\(|\b(?:if|elif|then|else|do|while|until|exec|time)\b)[ \t]*"
+_PYTHON_COMMAND = re.compile(rf"(?P<lead>{_COMMAND_START})(?P<python>python3?)(?=[ \t])", re.MULTILINE)
+# A pytest started any other way (its console script, uv, tox, ...): not hardened.
+_OTHER_PYTEST = re.compile(rf"{_COMMAND_START}(?:pytest|py\.test|uvx?|tox|nox)(?=\s|$)", re.MULTILINE)
+_HEREDOC_START = re.compile(r"<<-?[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+_HARDENED_SCRIPT_HEADER = (
+    "# [harbor_agent] Python calls hardened by SingularityEnvironment._harden_verifier_tests.\n"
+    "HARBOR_PYTEST_RUNNER=$(cat <<'HARBOR_PYTEST_RUNNER_PY'\n" + _PYTEST_RUNNER + "HARBOR_PYTEST_RUNNER_PY\n)\n"
+)
+
+
+def _harden_test_script(script: str, tests_dir: str = "/tests", tmp_dir: str = "/tmp") -> str | None:
+    """[CUSTOM] test.sh with every Python it runs kept from what the agent left in the container.
+
+    For a test.sh that runs its checks in the agent's container (no separate verifier) and is
+    not a known runner (see _harden_verifier_tests), e.g. UltraTerminal's tmax_13k tasks: they
+    write their tests to /tmp/test_final_state.py and run `python3 -m pytest` on it, so a
+    /tmp/conftest.py, a /pytest.ini or a pytest.py in the cwd the agent left would decide the
+    result. Outside heredoc bodies (the tests' own code):
+    - the .py files test.sh writes into tmp_dir are written into tests_dir instead (emptied
+      before verification, see _prepare_verifier_upload), wherever the script names them;
+    - `python -m pytest` runs _PYTEST_RUNNER under `python -P -s`, with
+      `-c /dev/null --rootdir=tests_dir --confcutdir=tests_dir -p no:cacheprovider`, as
+      _HARDENED_TEST_RUNNER does;
+    - any other `python`/`python3` command gets `-P -s`: the cwd and the agent's user site
+      no longer come first on sys.path, and the user site's startup code does not run.
+    The agent's code and packages stay importable by pytest tests (the runner appends them).
+
+    Args:
+        script: The task's test.sh.
+        tests_dir: Where the task's tests are, emptied before verification.
+        tmp_dir: The container's /tmp.
+
+    Returns:
+        The hardened script, or None when it cannot be hardened this way: it starts pytest
+        some other way, runs pytest on files outside tests_dir, or runs no Python at all.
+    """
+    lines = script.splitlines(keepends=True)
+    commands, terminator = [], None  # the lines outside heredoc bodies
+    for i, line in enumerate(lines):
+        if terminator is not None:
+            if line.strip() == terminator:
+                terminator = None
+            continue
+        commands.append(i)
+        heredoc = _HEREDOC_START.search(line)
+        if heredoc:
+            terminator = heredoc.group(2)
+    command_text = "".join(lines[i] for i in commands)
+    if _OTHER_PYTEST.search(command_text):
+        return None
+    written = set(re.findall(rf">\s*({re.escape(tmp_dir)}/[A-Za-z0-9_.-]+\.py)\b", command_text))
+
+    def harden(match: re.Match) -> str:
+        return f"{match['lead']}{match['python']} -P -s"
+
+    hardened_any = False
+    for i in commands:
+        line, count = _PYTHON_COMMAND.subn(harden, lines[i])
+        if count:
+            hardened_any = True
+            line = line.replace(
+                " -P -s -m pytest",
+                f' -P -s -c "$HARBOR_PYTEST_RUNNER" -c /dev/null --rootdir={tests_dir} --confcutdir={tests_dir}'
+                " -p no:cacheprovider",
+            )
+        lines[i] = line
+    if not hardened_any:
+        return None
+    result = "".join(lines)
+    for path in written:
+        result = result.replace(path, f"{tests_dir}/{path.rsplit('/', 1)[1]}")
+    # Every file pytest runs must now be one the verifier put in tests_dir.
+    for call in re.findall(r'"\$HARBOR_PYTEST_RUNNER"((?:[^\n\\]|\\\n)*)', result):
+        targets = [t for t in call.split() if not t.startswith("-") and ("/" in t or t.endswith(".py"))]
+        targets = [t for t in targets if not t.startswith(("/dev/null", "/logs/"))]
+        if not targets or not all(t.startswith(f"{tests_dir}/") for t in targets):
+            return None
+    shebang, _, rest = result.partition("\n") if result.startswith("#!") else ("", "", result)
+    return (f"{shebang}\n" if shebang else "") + _HARDENED_SCRIPT_HEADER + rest
 
 
 class MemoryLimitExceededError(Exception):
@@ -1919,15 +2002,20 @@ class SingularityEnvironment(BaseEnvironment):
         if not test_sh.exists():
             return
         content = test_sh.read_bytes()
-        if hashlib.sha256(content).hexdigest() not in _KNOWN_TEST_RUNNERS_SHA256:
-            self.logger.warning(f"{test_sh.name} is not a known test runner: running it unchanged (not hardened)")
-            return
+        if hashlib.sha256(content).hexdigest() in _KNOWN_TEST_RUNNERS_SHA256:
+            hardened = _HARDENED_TEST_RUNNER
+        else:
+            # [CUSTOM] Any other test.sh run in the agent's container: its Python calls.
+            hardened = _harden_test_script(content.decode(errors="replace"))
+            if hardened is None:
+                self.logger.warning(f"{test_sh.name} is not a known test runner: running it unchanged (not hardened)")
+                return
         if self._fakeroot:
             self.logger.warning(
                 "singularity_fakeroot is on: the agent can write the image's site-packages, "
                 "so the hardened test runner does not keep it from replacing pytest"
             )
-        test_sh.write_text(_HARDENED_TEST_RUNNER)
+        test_sh.write_text(hardened)
 
     async def download_file(self, source_path: str, target_path: Path | str) -> None:
         """Download a file from the container via staging directory."""
