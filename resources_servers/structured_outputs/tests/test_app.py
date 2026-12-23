@@ -196,6 +196,24 @@ class TestApp:
         assert missing_wrapper_result.reward == 0.0
         assert missing_wrapper_result.error_type == "missing_tool_payload_key"
 
+        # single_tool_multi_key: filling a distractor key as well as the payload key fails; empty ones are fine.
+        hedged_response = make_response(
+            self._create_response_function_call(
+                arguments=json.dumps({"extraction": valid_payload, "summary": {"title": "x"}})
+            )
+        )
+        hedged_request = missing_wrapper_request.model_copy(deep=True, update={"response": hedged_response})
+        hedged_result = await resources_server.verify(hedged_request)
+        assert hedged_result.reward == 0.0
+        assert hedged_result.error_type == "extra_tool_payload_keys"
+
+        empty_extra_response = make_response(
+            self._create_response_function_call(arguments=json.dumps({"extraction": valid_payload, "summary": None}))
+        )
+        empty_extra_request = missing_wrapper_request.model_copy(deep=True, update={"response": empty_extra_response})
+        empty_extra_result = await resources_server.verify(empty_extra_request)
+        assert empty_extra_result.reward == 1.0
+
         bad_payload_response = make_response(
             self._create_response_function_call(arguments=json.dumps({"name": "Alice", "age": "thirty"}))
         )

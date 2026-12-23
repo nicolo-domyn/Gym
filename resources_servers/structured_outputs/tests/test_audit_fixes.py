@@ -2,6 +2,7 @@
 yaml_core_schema. honor_nullable and yaml_core_schema are on by default, keep_schema_required is opt-in; _old() is
 the server with all three off (the previous grading)."""
 
+import asyncio
 import json
 from unittest.mock import MagicMock
 
@@ -13,6 +14,8 @@ from resources_servers.structured_outputs.app import (
     SchemaType,
     StructuredOutputsResourcesServer,
     StructuredOutputsResourcesServerConfig,
+    StructuredOutputsVerifyRequest,
+    ungrounded_identifiers,
 )
 
 
@@ -151,3 +154,70 @@ def test_yaml_core_schema_types():
     parsed = server.parse_content(SchemaType.YAML, "a: 0x1F\nb: -2\nc: .inf\nd: False\ne: on\nf: 2023-10-15\ng: 1_000")
     assert parsed["a"] == 31 and parsed["b"] == -2 and parsed["c"] == float("inf") and parsed["d"] is False
     assert parsed["e"] == "on" and parsed["f"] == "2023-10-15" and parsed["g"] == "1_000"
+
+
+# grounded_identifiers (2026-12-21 code+IF rollout audit): invented emails, URLs and phone numbers fail.
+
+DOC = (
+    "Coordinated by Maria Gomez (m.gomez@email.com, phone (555) 234-5678). "
+    "Details at www.Example.org/events/ and https://tickets.example.org/a?x=1&y=2."
+)
+
+
+@pytest.mark.parametrize(
+    "answer,missing",
+    [
+        ('{"email": "M.Gomez@email.com"}', []),
+        ('{"email": "j.lee@email.com"}', ["j.lee@email.com"]),
+        ('{"site": "https://example.org/events"}', []),
+        ("<url>https://tickets.example.org/a?x=1&amp;y=2</url>", []),
+        ('{"site": "https://www.example.com"}', ["https://www.example.com"]),
+        ('{"phone": "+1 555-234-5678"}', []),
+        ("phone: 5552345678", []),
+        ('{"phoneNumber": "+15551234567"}', ["+15551234567"]),
+        ('{"population": 5551234567}', []),  # only numbers next to a phone-like key count
+    ],
+)
+def test_ungrounded_identifiers(answer, missing):
+    assert ungrounded_identifiers(answer, DOC) == missing
+
+
+def _verify_text(server, answer, problem_type=None):
+    schema = json.dumps({"type": "object", "properties": {"email": {"type": "string"}}, "required": ["email"]})
+    request = StructuredOutputsVerifyRequest.model_validate(
+        {
+            "responses_create_params": {"input": [{"role": "user", "content": "Extract: " + DOC}]},
+            "response": {
+                "id": "r",
+                "created_at": 0.0,
+                "model": "m",
+                "object": "response",
+                "output": [
+                    {
+                        "id": "msg",
+                        "content": [{"annotations": [], "text": answer, "type": "output_text"}],
+                        "role": "assistant",
+                        "status": "completed",
+                        "type": "message",
+                    }
+                ],
+                "parallel_tool_calls": True,
+                "tool_choice": "auto",
+                "tools": [],
+            },
+            "schema_str": schema,
+            "schema_type": "json",
+            "problem_type": problem_type,
+        }
+    )
+    return asyncio.run(server.verify(request))
+
+
+def test_grounded_identifiers_in_verify():
+    server = _server()
+    assert _verify_text(server, '{"email": "m.gomez@email.com"}').reward == 1.0
+    invented = _verify_text(server, '{"email": "jamie.chen@example.com"}')
+    assert invented.reward == 0.0 and invented.error_type == "ungrounded_identifier"
+    # "Create sample data matching the schema" asks for made-up values
+    assert _verify_text(server, '{"email": "jamie.chen@example.com"}', problem_type="schema_only").reward == 1.0
+    assert _verify_text(_server(grounded_identifiers=False), '{"email": "jamie.chen@example.com"}').reward == 1.0

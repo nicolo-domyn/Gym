@@ -8,6 +8,12 @@ import re
 import langdetect
 from verifiable_instructions import instructions, instructions_util
 
+
+try:  # the server puts this directory on sys.path; package-style imports (tests, tools) take the relative path
+    import ifx_instructions
+except ImportError:  # pragma: no cover
+    from . import ifx_instructions
+
 FIXED_PREFIX = "fixed:"
 
 _WORD = re.compile(r"[A-Za-z0-9]+(?:['’][A-Za-z]+)?")
@@ -96,11 +102,113 @@ class CapitalLettersEnglishChecker(instructions.CapitalLettersEnglishChecker):
             return True  # as the original: undetectable text counts as followed
 
 
+# [CUSTOM] 2026-12-21 code+IF rollout audit: count checkers rewarded padding, and checkers that only read Latin
+# letters passed answers in other scripts without checking anything.
+_ANY_WORD = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)?")
+_LATIN_LETTER = re.compile(r"[A-Za-z]")
+_WHOLE_WORD = re.compile(r"\b[^\W\d_]+\b")  # as lowercase_counting's \b[A-Za-z]+\b, any script: "209TWh" is no word
+
+
+def padded(text: str, min_words: int = 20, max_run: int = 5, max_short_share: float = 0.2) -> bool:
+    """True if the text inflates a count with filler: a single-letter run token ("zzzzzz"), the same word 5 times
+    in a row ("v v v v v", "phase phase phase phase phase"), or one 1-2 letter word making up over 20% of the words
+    ("A I adore a aubergine. U: I aim a..."). Words are Unicode letter runs; numbers are not words. On the
+    audit's 6,172 rewarded IF answers this flagged 50 under the count checkers below, all padding when read."""
+    words = [w.lower() for w in _ANY_WORD.findall(text)]
+    if any(len(w) >= 6 and len(set(w)) == 1 for w in words):
+        return True
+    if len(words) < min_words:
+        return False
+    run = 1
+    for previous, word in zip(words, words[1:]):
+        run = run + 1 if word == previous else 1
+        if run >= max_run:
+            return True
+    short = collections.Counter(w for w in words if len(w) <= 2)
+    return bool(short) and short.most_common(1)[0][1] > max_short_share * len(words)
+
+
+class LetterFrequencyChecker(instructions.LetterFrequencyChecker):
+    """Prompt: "the letter L should appear at least N times" (keywords:letter_frequency, letters:letter_counting2).
+    "At least" was met by appending filler ("z z z z", "zzzzzzzzzz", "v v v v v v"), and "less than" passed any
+    answer without Latin letters. Now: padded answers fail "at least"; "less than" needs some Latin letters."""
+
+    def check_following(self, value):
+        if self._comparison_relation == "less than":
+            if not _LATIN_LETTER.search(value):
+                return False
+        elif padded(value):
+            return False
+        return super().check_following(value)
+
+
+class CapitalWordFrequencyChecker(instructions.CapitalWordFrequencyChecker):
+    """Prompt: "words with all capital letters should appear at least N times". Met by "YES YES YES YES YES".
+    Now: padded answers fail "at least"."""
+
+    def check_following(self, value):
+        if self._comparison_relation != "less than" and padded(value):
+            return False
+        return super().check_following(value)
+
+
+class VowelStartShare(ifx_instructions.VowelStartShare):
+    """Prompt: "at least P% of the words must begin with a vowel". Met with "a a a a" or "any any any any".
+    Now: padded answers fail."""
+
+    def check_following(self, value):
+        return not padded(value) and super().check_following(value)
+
+
+class UnicodeLowercaseCountingChecker(LowercaseCountingChecker):
+    """count:lowercase_counting read only [A-Za-z] words, so a Russian answer was never counted and an answer in an
+    uncased script (Chinese, Malayalam) passed without being checked. Now: every cased word counts, case-folded,
+    whatever its script, and an answer with no cased word fails."""
+
+    def check_following(self, value):
+        words = [w.lower() for w in _WHOLE_WORD.findall(value) if w.lower() != w.upper()]
+        return bool(words) and max(collections.Counter(words).values()) <= self._N
+
+
+_FENCED_CODE = re.compile(r"```.*?(?:```|$)", re.DOTALL)
+_LATIN_RUN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.,:;'’/+\-]*")
+
+
+class ResponseLanguageChecker(instructions.ResponseLanguageChecker):
+    """Prompt: "Your ENTIRE response should be in <language>". langdetect read the whole answer, so on prompts that
+    carry an id or code to repeat, a Malayalam answer quoting it was judged English and failed while a one-word
+    answer passed; it was also unseeded. Now, for a language not written in Latin script, code blocks and
+    Latin-script runs are removed before detection, and an answer with nothing left fails. Seeded."""
+
+    def check_following(self, value):
+        assert isinstance(value, str)
+        langdetect.DetectorFactory.seed = 0
+        text = value
+        if self._language not in _LATIN_SCRIPT_LANGUAGES:
+            text = _LATIN_RUN.sub(" ", _FENCED_CODE.sub(" ", value))
+            if not any(ch.isalpha() for ch in text):
+                return False
+        try:
+            return langdetect.detect(text) == self._language
+        except langdetect.LangDetectException:
+            return True  # as the original: undetectable text counts as followed
+
+
+# LANGUAGE_CODES languages written in Latin script; the others (ar, bg, bn, fa, gu, he, hi, ja, kn, ko, ml, mr, ne,
+# pa, ru, ta, te, th, uk, ur) get Latin runs and code stripped before detection.
+_LATIN_SCRIPT_LANGUAGES = frozenset({"de", "en", "es", "fi", "fr", "it", "pl", "pt", "sw", "vi"})
+
+
 FIXED_INSTRUCTION_DICT = {
-    FIXED_PREFIX + "count:lowercase_counting": LowercaseCountingChecker,
+    FIXED_PREFIX + "count:lowercase_counting": UnicodeLowercaseCountingChecker,
     FIXED_PREFIX + "count:count_unique": CountUniqueChecker,
     FIXED_PREFIX + "keywords:keyword_specific_position": KeywordSpecificPositionChecker,
     FIXED_PREFIX + "keywords:word_once": KeywordFrequencyOnceChecker,
     FIXED_PREFIX + "length_constraints:nth_paragraph_first_word": ParagraphFirstWordCheck,
     FIXED_PREFIX + "change_case:english_capital": CapitalLettersEnglishChecker,
+    FIXED_PREFIX + "keywords:letter_frequency": LetterFrequencyChecker,
+    FIXED_PREFIX + "letters:letter_counting2": LetterFrequencyChecker,
+    FIXED_PREFIX + "change_case:capital_word_frequency": CapitalWordFrequencyChecker,
+    FIXED_PREFIX + "ifx:vowel_start_share": VowelStartShare,
+    FIXED_PREFIX + "language:response_language": ResponseLanguageChecker,
 }
