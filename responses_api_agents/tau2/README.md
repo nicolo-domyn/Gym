@@ -39,9 +39,10 @@ python -m benchmarks.tau2.prepare_utils.runtime terminal_use
 python -m benchmarks.tau2.prepare_utils.runtime alltools
 ```
 
-By default the bridge installs runtime Tau from
-`https://github.com/bxyu-nvidia/tau2-bench@jk/bxyu-nemo-gym-stable-upstream-main-tau3`
-and fetches the Tau `data/` tree from the same ref. Override with
+By default the bridge installs runtime Tau from the private fork
+`https://github.com/igeniusai/tau2-bench.git` at a pinned commit, and fetches the Tau
+`data/` tree from the same commit. The fork is private, so git on the build host needs
+GitHub credentials for HTTPS, for example from a credential helper. Override with
 `NEMO_GYM_TAU2_BENCH_REPO_URL` and `NEMO_GYM_TAU2_BENCH_REF` when testing a
 different PR branch or commit.
 

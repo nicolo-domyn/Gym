@@ -1,0 +1,16 @@
+# A judge model server that any resources server can share through
+#   judge_model_server:
+#     type: responses_api_models
+#     name: judge_model
+# The endpoint comes from the environment, so the same file serves a judge on an external
+# API (JUDGE_PROXY = the forward proxy) and a judge inside the cluster (JUDGE_PROXY unset).
+# JUDGE_BASE_URL and JUDGE_MODEL are required: without them, the config fails to load.
+judge_model:
+  responses_api_models:
+    openai_model:
+      entrypoint: app.py
+      openai_base_url: ${oc.env:JUDGE_BASE_URL}
+      openai_api_key: ${oc.env:JUDGE_API_KEY,EMPTY}
+      openai_model: ${oc.env:JUDGE_MODEL}
+      proxy: ${oc.env:JUDGE_PROXY,null}
+      openai_default_headers: {}

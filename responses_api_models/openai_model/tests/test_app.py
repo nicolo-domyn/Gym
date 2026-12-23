@@ -29,7 +29,7 @@ from responses_api_models.openai_model.app import (
 
 
 class TestApp:
-    def _setup_server(self, max_concurrent_requests=None):
+    def _setup_server(self, max_concurrent_requests=None, proxy=None):
         config = SimpleModelServerConfig(
             host="0.0.0.0",
             port=8081,
@@ -39,6 +39,7 @@ class TestApp:
             entrypoint="",
             name="",
             max_concurrent_requests=max_concurrent_requests,
+            proxy=proxy,
         )
         return SimpleModelServer(config=config, server_client=MagicMock(spec=ServerClient))
 
@@ -150,6 +151,14 @@ class TestApp:
         assert called_args_response.get("model") == "dummy_model"
 
         server._client.create_response.assert_any_await(input="hello", model="dummy_model")
+
+    def test_proxy_reaches_the_client(self) -> None:
+        server = self._setup_server(proxy="http://proxy.example:3128")
+        assert server._client.proxy == "http://proxy.example:3128"
+
+    @pytest.mark.parametrize("proxy", [None, ""])
+    def test_no_proxy_means_direct(self, proxy) -> None:
+        assert self._setup_server(proxy=proxy)._client.proxy is None
 
     def test_semaphore_disabled_by_default(self) -> None:
         server = self._setup_server()
