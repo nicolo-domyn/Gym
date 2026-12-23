@@ -17,6 +17,7 @@
 import hashlib
 import logging
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -31,6 +32,7 @@ from responses_api_agents.harbor_agent.custom_envs.singularity.singularity impor
     SingularityEnvironment,
     _clear_tests_dir_command,
     _harden_test_script,
+    _make_programs_executable,
     _reset_python_link_command,
 )
 
@@ -141,6 +143,34 @@ def test_clearing_fails_when_tests_dir_is_not_a_directory(tmp_path: Path) -> Non
     (tmp_path / "tests").write_text("not a directory")
     result = subprocess.run([shutil.which("bash"), "-c", _clear_tests_dir_command(str(tmp_path / "tests"))])
     assert result.returncode != 0
+
+
+def test_programs_are_made_executable(tmp_path: Path) -> None:
+    """Scripts and ELF programs among the tests get +x (the HF repos store them as 100644), nothing else."""
+    contents = {
+        "oracle_processor": b"#!/usr/bin/env python3\nprint(1)\n",
+        "sub/oracle_bin": b"\x7fELF\x02\x01\x01\x00",
+        "test_outputs.py": b"import pytest\n",
+        "expected.json": b"{}",
+        "test.sh": b"#!/bin/bash\n",
+    }
+    for name, content in contents.items():
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(content)
+        path.chmod(0o755 if name == "test.sh" else 0o644)
+
+    changed = _make_programs_executable(tmp_path)
+
+    assert changed == [tmp_path / "oracle_processor", tmp_path / "sub" / "oracle_bin"]
+    modes = {name: (tmp_path / name).stat().st_mode & 0o777 for name in contents}
+    assert modes == {
+        "oracle_processor": 0o755,
+        "sub/oracle_bin": 0o755,
+        "test_outputs.py": 0o644,
+        "expected.json": 0o644,
+        "test.sh": 0o755,
+    }
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
@@ -266,10 +296,10 @@ class TestHardenTestScript:
         assert hardened.startswith("#!/bin/bash\n# [harbor_agent]")
         assert "cat << 'TEST_EOF' > /tests/test_final_state.py" in hardened
         assert (
-            'if python3 -P -s -c "$HARBOR_PYTEST_RUNNER" -c /dev/null --rootdir=/tests --confcutdir=/tests'
+            'if python3 -I -c "$HARBOR_PYTEST_RUNNER" -c /dev/null --rootdir=/tests --confcutdir=/tests'
             " -p no:cacheprovider /tests/test_final_state.py -x --tb=short 2>&1; then" in hardened
         )
-        assert "\npython3 -P -s - <<'PY'\n" in hardened
+        assert "\npython3 -I - <<'PY'\n" in hardened
         # Heredoc bodies (the tests' own code) are not rewritten, only the moved file's path.
         assert "    # python3 -m pytest /tmp/elsewhere.py inside" in hardened
         assert 'open("/tmp/answer.txt")' in hardened
@@ -278,7 +308,24 @@ class TestHardenTestScript:
         script = "cd /tmp && python -m pytest -q --junitxml=/logs/verifier/junit.xml /tests/test_hidden.py\n"
         hardened = _harden_test_script(script)
         assert hardened is not None
-        assert 'cd /tmp && python -P -s -c "$HARBOR_PYTEST_RUNNER" -c /dev/null --rootdir=/tests' in hardened
+        assert 'cd /tmp && python -I -c "$HARBOR_PYTEST_RUNNER" -c /dev/null --rootdir=/tests' in hardened
+
+    @pytest.mark.parametrize(
+        ("command", "hardened_command"),
+        [
+            ("python3 -I -m pytest", "python3 -I -I -c"),  # frontier_synth: options stay as they are
+            ("python3 -u -W ignore -m pytest", "python3 -I -u -W ignore -c"),
+            ("python3 -mpytest", "python3 -I -c"),
+            ("timeout 120s python3 -m pytest", "timeout 120s python3 -I -c"),
+        ],
+    )
+    def test_interpreter_options_before_pytest(self, command: str, hardened_command: str) -> None:
+        hardened = _harden_test_script(f"{command} /tests/test_outputs.py -rA\n")
+        assert hardened is not None
+        assert hardened.endswith(
+            f'\n{hardened_command} "$HARBOR_PYTEST_RUNNER" -c /dev/null --rootdir=/tests --confcutdir=/tests'
+            " -p no:cacheprovider /tests/test_outputs.py -rA\n"
+        )
 
     @pytest.mark.parametrize(
         "script",
@@ -287,10 +334,32 @@ class TestHardenTestScript:
             "uvx pytest /tests/test_outputs.py\n",
             "cd /app && python3 -m pytest tests/\n",  # the repository's tests and configuration
             "bash /tests/run.sh\n",  # no Python of its own
+            # A `-m pytest` the rewrite does not reach, even when another Python call is hardened.
+            "python3 -c 'print(1)'\n/usr/bin/python3 -m pytest /tests/test_outputs.py\n",
+            "python3 -c 'print(1)'\nVAR=1 python3 -m pytest /tests/test_outputs.py\n",
+            "python3 -c 'print(1)'\ntimeout -k 5 60 python3 -m pytest /tests/test_outputs.py\n",
+            "python3 -Im pytest /tests/test_outputs.py\n",
         ],
     )
     def test_not_hardened(self, script: str) -> None:
         assert _harden_test_script(script) is None
+
+    def test_here_string_is_not_a_heredoc(self) -> None:
+        hardened = _harden_test_script("grep -q x <<< hello\npython3 -m pytest /tests/test_outputs.py\n")
+        assert hardened is not None
+        assert 'python3 -I -c "$HARBOR_PYTEST_RUNNER"' in hardened
+
+    def test_only_the_written_path_is_moved(self) -> None:
+        script = (
+            "cat > /tmp/t.py <<'EOF'\ndef test_x():\n    pass\nEOF\n"
+            "cp /var/tmp/t.py /tmp/t.py.bak\n"
+            "python3 -m pytest /tmp/t.py\n"
+        )
+        hardened = _harden_test_script(script)
+        assert hardened is not None
+        assert "\ncat > /tests/t.py <<'EOF'\n" in hardened
+        assert "\ncp /var/tmp/t.py /tmp/t.py.bak\n" in hardened
+        assert hardened.endswith(" -p no:cacheprovider /tests/t.py\n")
 
     @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
     def test_hardened_tmax_runner_is_valid_bash(self, tmp_path: Path) -> None:
@@ -303,30 +372,76 @@ class TestHardenTestScript:
         assert (tmp_path / "test.sh").read_text() == _harden_test_script(_TMAX_TEST_SH)
 
 
+def _python_with_pytest(version: str | None) -> str | None:
+    """sys.executable for None, else the first python<version> on PATH that can import pytest."""
+    if version is None:
+        return sys.executable
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        python = Path(directory) / f"python{version}"
+        if python.is_file() and os.access(python, os.X_OK):
+            if subprocess.run([python, "-c", "import pytest"], capture_output=True).returncode == 0:
+                return str(python)
+    return None
+
+
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
+# Python 3.10 is what nearly all UltraTerminal images have (no -P there); None: this Python.
+@pytest.mark.parametrize("python_version", [None, "3.10"])
 @pytest.mark.parametrize("hardened", [False, True])
-def test_tmax_runner_with_a_planted_conftest(tmp_path: Path, hardened: bool) -> None:
-    """The agent's /tmp/conftest.py turns the failing test into a pass, unless test.sh is hardened.
+@pytest.mark.parametrize(
+    ("planted", "reward", "hardened_reward"),
+    [
+        ("nothing", "1", "1"),  # the right answer
+        ("pytest config", "1", "0"),  # a wrong answer, with the agent's /tmp/conftest.py and /pytest.ini
+        ("cwd and user site", "0", "1"),  # the right answer, with a fake pytest in the cwd
+    ],
+)
+def test_tmax_runner(
+    tmp_path: Path, planted: str, reward: str, hardened_reward: str, hardened: bool, python_version: str | None
+) -> None:
+    """UltraTerminal's tmax test.sh, as is and hardened, with what the agent may have planted.
 
     root/ stands for the container's /: tmp/ is /tmp, tests/ is /tests (emptied before the
-    verifier copies the tests in), app/ the cwd, logs/ is /logs.
+    verifier copies the tests in), app/ the cwd, logs/ is /logs, home/ the agent's $HOME.
     """
+    python = _python_with_pytest(python_version)
+    if python is None:
+        pytest.skip(f"no python{python_version} with pytest on PATH")
     root = tmp_path / "root"
-    tmp, tests, app, logs = (root / d for d in ("tmp", "tests", "app", "logs"))
-    for d in (tmp, tests, app):
+    tmp, tests, app, logs, home, bin_dir = (root / d for d in ("tmp", "tests", "app", "logs", "home", "bin"))
+    for d in (tmp, tests, app, home, bin_dir):
         d.mkdir(parents=True)
-    (tmp / "answer.txt").write_text("41\n")  # the agent's (wrong) answer
-    (tmp / "conftest.py").write_text(_FORCE_PASS)  # planted
-    (root / "pytest.ini").write_text("[pytest]\n")  # planted: pytest would take / as rootdir
-    script = _TMAX_TEST_SH.replace("/logs/", f"{logs}/").replace("/tmp/", f"{tmp}/")
+    (bin_dir / "python3").write_text(f'#!/bin/sh\nexec {shlex.quote(python)} "$@"\n')
+    (bin_dir / "python3").chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PYTEST_", "PYTHON"))}
+    env.update(PATH=f"{bin_dir}:{env['PATH']}", HOME=str(home))
+
+    (tmp / "answer.txt").write_text("41\n" if planted == "pytest config" else "42\n")
+    marker = tmp_path / "usercustomize_ran"
+    if planted == "pytest config":
+        (tmp / "conftest.py").write_text(_FORCE_PASS)
+        (root / "pytest.ini").write_text("[pytest]\n")  # pytest would take / as rootdir
+    elif planted == "cwd and user site":
+        (app / "pytest.py").write_text("raise SystemExit('fake pytest from the cwd')\n")
+        user_site = subprocess.run(
+            [python, "-I", "-c", "import site; print(site.getusersitepackages())"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        Path(user_site).mkdir(parents=True)
+        (Path(user_site) / "usercustomize.py").write_text(f"open({str(marker)!r}, 'w').close()\n")
+    # /tmp/ first: tmp_path itself may be under /tmp.
+    script = _TMAX_TEST_SH.replace("/tmp/", f"{tmp}/").replace("/logs/", f"{logs}/")
     if hardened:
         script = _harden_test_script(script, tests_dir=str(tests), tmp_dir=str(tmp))
     (root / "test.sh").write_text(script)
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("PYTEST_", "PYTHON"))}
-    env["PATH"] = f"{Path(sys.executable).parent}:{env['PATH']}"  # python3 with pytest
     result = subprocess.run(
         ["bash", str(root / "test.sh")], cwd=app, env=env, capture_output=True, text=True, timeout=120
     )
-    assert (logs / "verifier" / "reward.txt").read_text().strip() == ("0" if hardened else "1"), (
+    assert (logs / "verifier" / "reward.txt").read_text().strip() == (hardened_reward if hardened else reward), (
         result.stdout + result.stderr
     )
+    if hardened:
+        assert not marker.exists()
