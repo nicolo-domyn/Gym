@@ -371,6 +371,12 @@ class TestHardenTestScript:
         _harden(tmp_path)
         assert (tmp_path / "test.sh").read_text() == _harden_test_script(_TMAX_TEST_SH)
 
+    def test_separate_verifier_is_not_hardened(self, tmp_path: Path) -> None:
+        (tmp_path / "test.sh").write_text(_TMAX_TEST_SH)
+        env = SimpleNamespace(logger=logging.getLogger("test"), _fakeroot=False, _is_separate_verifier=True)
+        SingularityEnvironment._harden_verifier_tests(env, tmp_path)
+        assert (tmp_path / "test.sh").read_text() == _TMAX_TEST_SH
+
 
 def _python_with_pytest(version: str | None) -> str | None:
     """sys.executable for None, else the first python<version> on PATH that can import pytest."""

@@ -194,12 +194,11 @@ def test_redacting_session_retries_unreadable_mount_table():
 def test_setup_uses_redacting_session_and_matches_parent():
     """setup() starts a _RedactingTmuxSession with the parent's arguments; the parent is the pinned copy."""
     agent = SimpleNamespace(
-        _record_terminal_session=False,
+        options=SimpleNamespace(record_terminal_session=False, tmux_pane_width=160, tmux_pane_height=40),
         name=lambda: "terminus-2-nemo-gym",
-        _tmux_pane_width=160,
-        _tmux_pane_height=40,
+        _extra_env={},
     )
-    environment = SimpleNamespace(trial_paths=SimpleNamespace(agent_dir=Path("/x")))
+    environment = SimpleNamespace(trial_paths=SimpleNamespace(agent_dir=Path("/x")), default_user=None)
     with (
         patch.object(TmuxSession, "__init__", return_value=None) as init,
         patch.object(TmuxSession, "start", AsyncMock()) as start,
@@ -222,12 +221,21 @@ def _body(function) -> str:
     return ast.unparse(ast.Module(body=body, type_ignores=[]))
 
 
+def _query_llm_agent(enable_summarize: bool) -> SimpleNamespace:
+    """The attributes Terminus2._query_llm reads before and after a failed call."""
+    return SimpleNamespace(
+        options=SimpleNamespace(enable_summarize=enable_summarize),
+        _llm_call_kwargs={},
+        logger=MagicMock(),
+        _api_request_times=[],
+    )
+
+
 def _query_llm_calls(error: Exception, enable_summarize: bool) -> int:
     """How many times Terminus2NemoGym._query_llm sends the prompt when every call raises error."""
     chat = SimpleNamespace(chat=AsyncMock(side_effect=error))
-    agent = SimpleNamespace(_enable_summarize=enable_summarize, logger=MagicMock(), _api_request_times=[])
     with pytest.raises(type(error)):
-        asyncio.run(Terminus2NemoGym._query_llm(agent, chat, "prompt", (None, None, None)))
+        asyncio.run(Terminus2NemoGym._query_llm(_query_llm_agent(enable_summarize), chat, "prompt"))
     return chat.chat.await_count
 
 
@@ -241,7 +249,37 @@ def test_query_llm_still_retries_other_errors_and_summarization():
     (here its handler fails without a session, so the error it raises is retried)."""
     assert _query_llm_calls(RuntimeError("down"), enable_summarize=False) == 3
     chat = SimpleNamespace(chat=AsyncMock(side_effect=ContextLengthExceededError("full")))
-    agent = SimpleNamespace(_enable_summarize=True, logger=MagicMock(), _api_request_times=[])
     with pytest.raises(RuntimeError, match="without session"):
-        asyncio.run(Terminus2NemoGym._query_llm(agent, chat, "prompt", (None, None, None)))
+        asyncio.run(Terminus2NemoGym._query_llm(_query_llm_agent(enable_summarize=True), chat, "prompt"))
     assert chat.chat.await_count == 3
+
+
+def test_init_takes_gym_kwargs_and_builds_nemo_gym_llm(tmp_path: Path):
+    """The kwargs Gym passes (harbor_agent.yaml, app.py's _build_job_config, a training config's
+    nemo_model_server_timeout_sec) pass harbor's options check (Job.create's preflight, then
+    __init__) and reach the NemoGymLLM that Terminus2.__init__ builds through _init_llm."""
+    kwargs = {
+        "api_base": "http://localhost:8000/v1",
+        "responses_create_params": {"temperature": 1.0, "top_p": 0.95},
+        "temperature": 1.0,
+        "max_turns": 60,
+        "interleaved_thinking": True,
+        "enable_summarize": False,
+        "collect_rollout_details": True,
+        "trajectory_config": {"raw_content": True},
+        "model_info": {"max_input_tokens": 131072, "max_output_tokens": 131072, "input_cost_per_token": 0.0},
+        "nemo_model_server_timeout_sec": 300.0,
+    }
+    Terminus2NemoGym.preflight(kwargs)
+    agent = Terminus2NemoGym(logs_dir=tmp_path, model_name="policy_model", **kwargs)
+
+    llm = agent._llm
+    assert isinstance(llm, NemoGymLLM)
+    assert llm._api_base == "http://localhost:8000/v1" and llm._timeout_sec == 300.0
+    assert llm._collect_rollout_details and llm._extra_chat_params["top_p"] == 0.95
+    assert llm.get_model_context_limit() == 131072 and llm.get_model_output_limit() == 131072
+    assert agent._max_episodes == 60
+    assert agent.options.interleaved_thinking and not agent.options.enable_summarize
+    assert agent.options.trajectory_config == {"raw_content": True}
+    with pytest.raises(ValueError, match="api_base is required"):
+        Terminus2NemoGym(logs_dir=tmp_path, model_name="policy_model")

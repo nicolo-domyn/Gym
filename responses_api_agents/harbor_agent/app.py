@@ -149,7 +149,7 @@ async def run_harbor_job(job_config_dict: dict) -> str:
     from harbor.models.job.config import JobConfig
 
     config = JobConfig(**job_config_dict)
-    job = Job(config)
+    job = await Job.create(config)
 
     job_error = None
     try:
@@ -691,9 +691,8 @@ class HarborAgent(SimpleResponsesAPIAgent):
         responses_create_params: Optional[dict[str, Any]] = None,
     ) -> dict:
         """Build a Harbor JobConfig dict for a single task."""
-        from harbor.models.job.config import JobConfig, LocalDatasetConfig, OrchestratorConfig, RegistryDatasetConfig
-        from harbor.models.registry import RemoteRegistryInfo
-        from harbor.models.task.paths import TaskPaths
+        from harbor.models.job.config import DatasetConfig, JobConfig
+        from harbor.models.task.task import Task
         from harbor.models.trial.config import AgentConfig, EnvironmentConfig, TaskConfig, VerifierConfig
 
         agent_kwargs: dict[str, Any] = {"api_base": api_base}
@@ -763,34 +762,29 @@ class HarborAgent(SimpleResponsesAPIAgent):
             ),
         )
 
-        orchestrator_config = OrchestratorConfig(
-            n_concurrent_trials=1,
-            quiet=True,
-        )
-
         task_configs: list[TaskConfig] = []
         if has_registry:
-            dataset_config = RegistryDatasetConfig(
-                registry=RemoteRegistryInfo(),
+            # Default registry, as RemoteRegistryInfo() was before harbor 0.24.
+            dataset_config = DatasetConfig(
                 name=dataset_source.dataset_name,
                 version=dataset_source.dataset_version,
                 task_names=[task_name],
             )
         else:
-            # [CUSTOM] Load the one task by path. A
-            # LocalDatasetConfig lists the whole category directory (tens of
-            # thousands of entries, four existence checks each) on every
-            # rollout to keep one task: heavy on Lustre metadata. Same task
-            # and source name as LocalDatasetConfig.get_task_configs builds.
-            # An invalid task keeps the dataset path, so harbor still raises
-            # its own error inside the job (reward 0), not here (HTTP 500).
+            # [CUSTOM] Load the one task by path. A local DatasetConfig lists
+            # the whole category directory (tens of thousands of entries, each
+            # one's task.toml parsed) on every rollout to keep one task: heavy
+            # on Lustre metadata. Same task and source name as its
+            # get_task_configs builds. An invalid task keeps the dataset path,
+            # so harbor still raises its own error inside the job (reward 0),
+            # not here (HTTP 500).
             local_path = Path(dataset_source.local_dataset_path)
             task_path = local_path / task_name
-            if TaskPaths(task_path).is_valid():
+            if Task.is_valid_dir(task_path):
                 dataset_config = None
                 task_configs = [TaskConfig(path=task_path, source=local_path.expanduser().resolve().name)]
             else:
-                dataset_config = LocalDatasetConfig(path=local_path, task_names=[task_name])
+                dataset_config = DatasetConfig(path=local_path, task_names=[task_name])
 
         job_config = JobConfig(
             job_name=job_name,
@@ -798,7 +792,8 @@ class HarborAgent(SimpleResponsesAPIAgent):
             timeout_multiplier=(
                 self.config.harbor_timeout_multiplier if self.config.harbor_timeout_multiplier is not None else 1.0
             ),
-            orchestrator=orchestrator_config,
+            n_concurrent_trials=1,
+            quiet=True,
             environment=environment_config,
             verifier=verifier_config,
             agents=[agent_config],
