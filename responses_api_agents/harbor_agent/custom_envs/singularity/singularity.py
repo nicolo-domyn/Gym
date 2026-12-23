@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import posixpath
+import re
 import shutil
 import signal
 import socket
@@ -46,7 +47,8 @@ from harbor.models.trial.paths import EnvironmentPaths, TrialPaths
 # datagen-flash universal runner (Nemotron-Terminal-Synthetic-Tasks), shared by every task
 # of the agentic mix. Any other test.sh runs unchanged.
 _KNOWN_TEST_RUNNERS_SHA256 = frozenset({"d5f0f385ea3becba62eae7b657c827effb6b9466cc7534880b07f7d7253c4962"})
-# [CUSTOM] Starts pytest for _HARDENED_TEST_RUNNER, under `python3 -P -s`. The pytest plugins
+# [CUSTOM] Starts pytest for _HARDENED_TEST_RUNNER, under `python3 -P -s`, and for the scripts
+# _harden_test_script rewrites, under `python3 -I` (Python 3.10 has no -P). The pytest plugins
 # are the ones found before the agent's user site joins sys.path (the image's and those the
 # verifier installed); plugin autoloading is off only while this pytest configures itself, so
 # processes the tests start see the environment unchanged.
@@ -162,6 +164,110 @@ exit $PYTEST_EXIT
 # [CUSTOM] Written by SingularityEnvironment.stop() into the trial dir, read by harbor_agent/app.py.
 ENVIRONMENT_METRICS_FILENAME = "environment_metrics.json"
 
+# [CUSTOM] For _harden_test_script: where a shell command starts, then `python`/`python3`, the
+# interpreter options it is given (kept as they are; -W and -X take a value) and `-m pytest`.
+# `timeout <duration>` (one tmax task) counts as a command start; timeout with options does not.
+_COMMAND_START = (
+    r"(?:^|[;&|(!`]|\$\(|\b(?:if|elif|then|else|do|while|until|exec|time)\b|\btimeout[ \t]+[0-9.]+[smhd]?(?=[ \t]))"
+    r"[ \t]*"
+)
+_COMMAND_END = r"(?![^\s;&|)`])"
+_PYTHON_COMMAND = re.compile(
+    rf"(?P<lead>{_COMMAND_START})(?P<python>python3?)"
+    r"(?P<options>(?:[ \t]+(?:-[bBdEIOPqRsSuvx]+|-[WX][ \t]*[^\s;&|)`]+))*)"
+    rf"(?P<pytest>[ \t]+-m[ \t]*(?:pytest|py\.test){_COMMAND_END})?{_COMMAND_END}",
+    re.MULTILINE,
+)
+# A pytest started any other way (its console script, uv, tox, ...): not hardened.
+_OTHER_PYTEST = re.compile(rf"{_COMMAND_START}(?:pytest|py\.test|uvx?|tox|nox)(?=\s|$)", re.MULTILINE)
+# A `-m pytest` left after _PYTHON_COMMAND (`/usr/bin/python3 -m`, `timeout 60 python3 -m`, `-Im`):
+# that pytest would still read the agent's configuration, so the script is not hardened.
+_PYTEST_MODULE = re.compile(r"(?<![^\s;&|(`])-[A-Za-z]*m[ \t]*(?:pytest|py\.test)(?![\w.-])")
+# `<<` but not a here-string (`<<<`), which has no body.
+_HEREDOC_START = re.compile(r"(?<!<)<<(?!<)-?[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+_HARDENED_SCRIPT_HEADER = (
+    "# [harbor_agent] Python calls hardened by SingularityEnvironment._harden_verifier_tests.\n"
+    "HARBOR_PYTEST_RUNNER=$(cat <<'HARBOR_PYTEST_RUNNER_PY'\n" + _PYTEST_RUNNER + "HARBOR_PYTEST_RUNNER_PY\n)\n"
+)
+
+
+def _harden_test_script(script: str, tests_dir: str = "/tests", tmp_dir: str = "/tmp") -> str | None:
+    """[CUSTOM] test.sh with every Python it runs kept from what the agent left in the container.
+
+    For a test.sh that runs its checks in the agent's container (no separate verifier) and is
+    not a known runner (see _harden_verifier_tests), e.g. UltraTerminal's tmax_13k tasks: they
+    write their tests to /tmp/test_final_state.py and run `python3 -m pytest` on it, so a
+    /tmp/conftest.py, a /pytest.ini or a pytest.py in the cwd the agent left would decide the
+    result. Outside heredoc bodies (the tests' own code):
+    - the .py files test.sh writes into tmp_dir are written into tests_dir instead (emptied
+      before verification, see _prepare_verifier_upload), wherever the script names them;
+    - `python -m pytest`, with any interpreter options before `-m` (frontier_synth's
+      `python3 -I -m pytest`), runs _PYTEST_RUNNER under `python -I`, with
+      `-c /dev/null --rootdir=tests_dir --confcutdir=tests_dir -p no:cacheprovider`, as
+      _HARDENED_TEST_RUNNER does;
+    - any other `python`/`python3` command gets `-I`: neither the cwd (the script's directory
+      for a script) nor the agent's user site is on sys.path, and the user site's startup
+      code does not run.
+    `-I` and not `-P -s` as in _HARDENED_TEST_RUNNER: -P needs Python 3.11 and nearly all
+    UltraTerminal images have 3.10. -I also ignores PYTHONPATH and the other PYTHON*
+    variables, and is not passed on to the processes the tests start.
+    The agent's code and packages stay importable by pytest tests (the runner appends them).
+
+    Args:
+        script: The task's test.sh.
+        tests_dir: Where the task's tests are, emptied before verification.
+        tmp_dir: The container's /tmp.
+
+    Returns:
+        The hardened script, or None when it cannot be hardened this way: it starts pytest
+        some other way (its console script, uv, a `-m pytest` not run by `python`/`python3`
+        itself, such as `/usr/bin/python3 -m pytest` or `timeout 60 python3 -m pytest`),
+        runs pytest on files outside tests_dir, or runs no Python at all.
+    """
+    lines = script.splitlines(keepends=True)
+    commands, terminator = [], None  # the lines outside heredoc bodies
+    for i, line in enumerate(lines):
+        if terminator is not None:
+            if line.strip() == terminator:
+                terminator = None
+            continue
+        commands.append(i)
+        heredoc = _HEREDOC_START.search(line)
+        if heredoc:
+            terminator = heredoc.group(2)
+    command_text = "".join(lines[i] for i in commands)
+    if _OTHER_PYTEST.search(command_text):
+        return None
+    written = set(re.findall(rf">\s*({re.escape(tmp_dir)}/[A-Za-z0-9_.-]+\.py)\b", command_text))
+
+    def harden(match: re.Match) -> str:
+        command = f"{match['lead']}{match['python']} -I{match['options']}"
+        if match["pytest"]:
+            command += (
+                f' -c "$HARBOR_PYTEST_RUNNER" -c /dev/null --rootdir={tests_dir} --confcutdir={tests_dir}'
+                " -p no:cacheprovider"
+            )
+        return command
+
+    hardened_any = False
+    for i in commands:
+        lines[i], count = _PYTHON_COMMAND.subn(harden, lines[i])
+        hardened_any = hardened_any or count > 0
+    if not hardened_any or _PYTEST_MODULE.search("".join(lines[i] for i in commands)):
+        return None
+    result = "".join(lines)
+    for path in written:
+        moved = f"{tests_dir}/{path.rsplit('/', 1)[1]}"
+        result = re.sub(rf"(?<![\w./-]){re.escape(path)}(?![\w.-])", lambda _: moved, result)
+    # Every file pytest runs must now be one the verifier put in tests_dir.
+    for call in re.findall(r'"\$HARBOR_PYTEST_RUNNER"((?:[^\n\\]|\\\n)*)', result):
+        targets = [t for t in call.split() if not t.startswith("-") and ("/" in t or t.endswith(".py"))]
+        targets = [t for t in targets if not t.startswith(("/dev/null", "/logs/"))]
+        if not targets or not all(t.startswith(f"{tests_dir}/") for t in targets):
+            return None
+    shebang, _, rest = result.partition("\n") if result.startswith("#!") else ("", "", result)
+    return (f"{shebang}\n" if shebang else "") + _HARDENED_SCRIPT_HEADER + rest
+
 
 class MemoryLimitExceededError(Exception):
     """Raised when a container exceeds its memory limit."""
@@ -242,6 +348,34 @@ def _reset_python_link_command(link_dir: str = _PYTHON_LINK_DIR) -> str:
         "if ! command -v python >/dev/null && command -v python3 >/dev/null; then "
         f'mkdir {link_dir} && ln -s "$(command -v python3)" {link_dir}/python; fi'
     )
+
+
+def _make_programs_executable(directory: Path) -> list[Path]:
+    """[CUSTOM] Give the scripts (#!) and ELF programs under directory back their execute bits.
+
+    The HF task repos store every file as 100644 and the download keeps that: an UltraTerminal
+    test that runs a reference program such as /tests/oracle_processor (a `#!/usr/bin/env
+    python3` script) then fails on permissions, and even a correct solution gets reward 0.
+
+    Args:
+        directory: The staged copy of the task's tests (the task store is not modified).
+
+    Returns:
+        The files made executable.
+    """
+    changed = []
+    for path in sorted(directory.rglob("*")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        mode = path.stat().st_mode
+        if mode & 0o111:
+            continue
+        with path.open("rb") as f:
+            head = f.read(4)
+        if head.startswith(b"#!") or head == b"\x7fELF":
+            path.chmod(mode | 0o111)
+            changed.append(path)
+    return changed
 
 
 def _clear_tests_dir_command(tests_dir: str) -> str:
@@ -1834,6 +1968,9 @@ class SingularityEnvironment(BaseEnvironment):
         # [CUSTOM] Harbor's Verifier uploads the task tests to /tests right before running
         # tests/test.sh, in the same container the agent used: see _prepare_verifier_upload.
         if target_dir.rstrip("/") == str(EnvironmentPaths.tests_dir):
+            # cp keeps the staged modes: the tests' programs arrive executable.
+            if made_executable := _make_programs_executable(staging_subdir):
+                self.logger.debug(f"Made executable in the staged tests: {[p.name for p in made_executable]}")
             await self._prepare_verifier_upload(staging_subdir)
 
         # Create target directory and copy
@@ -1919,15 +2056,20 @@ class SingularityEnvironment(BaseEnvironment):
         if not test_sh.exists():
             return
         content = test_sh.read_bytes()
-        if hashlib.sha256(content).hexdigest() not in _KNOWN_TEST_RUNNERS_SHA256:
-            self.logger.warning(f"{test_sh.name} is not a known test runner: running it unchanged (not hardened)")
-            return
+        if hashlib.sha256(content).hexdigest() in _KNOWN_TEST_RUNNERS_SHA256:
+            hardened = _HARDENED_TEST_RUNNER
+        else:
+            # [CUSTOM] Any other test.sh run in the agent's container: its Python calls.
+            hardened = _harden_test_script(content.decode(errors="replace"))
+            if hardened is None:
+                self.logger.warning(f"{test_sh.name} is not a known test runner: running it unchanged (not hardened)")
+                return
         if self._fakeroot:
             self.logger.warning(
                 "singularity_fakeroot is on: the agent can write the image's site-packages, "
                 "so the hardened test runner does not keep it from replacing pytest"
             )
-        test_sh.write_text(_HARDENED_TEST_RUNNER)
+        test_sh.write_text(hardened)
 
     async def download_file(self, source_path: str, target_path: Path | str) -> None:
         """Download a file from the container via staging directory."""

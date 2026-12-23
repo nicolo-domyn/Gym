@@ -39,6 +39,11 @@ harbor_agent:
         debugging:
           local_dataset_path: "${oc.env:HARBOR_TASKS_DIR}/debugging"
           workdir: "/app"
+        # [CUSTOM] harness-hub/UltraTerminal tasks, as finer-flows' ultraterminal pipeline
+        # selects them (tasks/<task_id>/ of the HF repo). No workdir: it differs per task and
+        # comes from each task's Dockerfile WORKDIR.
+        ultraterminal:
+          local_dataset_path: "${oc.env:HARBOR_TASKS_DIR}/ultraterminal"
 
       # Agent – which Harbor agent to use (set name or import_path)
       harbor_agent_name: null
